@@ -12,12 +12,20 @@ POSIX-compatible OpenWrt shell scripts for dual-stack IPv4 and IPv6 latency prob
 
 The client runs directly on an OpenWrt router without Python. Every two minutes, it runs parallel IPv4 and IPv6 `fping` measurements against configured targets. Each cycle collects 12 probes per target at an 8-second interval and maps the results to 12 consecutive 10-second RRD time slots. Results are buffered locally under `/tmp` and sent in batches over WireGuard to the backend HTTP ingest service.
 
+### Probe Timing vs. Storage Resolution
+
+Pingmon intentionally separates ICMP probe timing from data storage resolution.
+
+Each 120-second measurement cycle collects **12 ICMP samples per target** using an **8-second `fping` interval**. This lets probing finish within the cycle and leaves time for processing and data delivery.
+
+The 12 samples are assigned to **12 consecutive 10-second timestamp slots** in the RRDtool time series. These timestamps represent logical storage intervals, **not the exact transmission times** of the individual ICMP probes.
+
 Canonical target definitions are maintained in the [pingmon-backend](https://github.com/kovacsr89/pingmon-backend) repository (`config/`) and deployed to `/etc/pingmon/` on the router to avoid configuration drift.
 
 ### Key Capabilities
 
 - **Dual-Stack Parallel Probing (`measure.sh`):** Runs IPv4 (`fping -4`) and IPv6 (`fping -6`) probes concurrently, with 12 samples per target per two-minute cycle.
-- **Resilient Rolling Buffer:** Stores up to 8,640 timestamped sample rows per protocol (24 hours at 10-second resolution) in `/tmp`. Tracks the last successfully delivered timestamp and sends pending data in batches of up to 60 rows after temporary WireGuard or VPS interruptions.
+- **Resilient Rolling Buffer:** Stores up to 8,640 timestamped sample rows per protocol (24 hours at 10-second resolution) in `/tmp`. Tracks the last successfully delivered timestamp and sends pending data in batches of up to 60 rows after temporary WireGuard or VPS interruptions. The `/tmp` buffer is temporary and does not survive router reboots; this avoids unnecessary flash writes.
 - **Parallel IP-Sticky DNS Resolver (`resolve.sh`):** Uses up to 32 concurrent `nslookup` workers, retains a previously selected address when still present among multiple A/AAAA answers, and falls back to a prior address if DNS resolution fails.
 - **Coordinated PPPoE Maintenance (`pppoe-restart.sh`):** Optional scheduled reconnection using atomic `mkdir` locks to coordinate with measurements and DNS updates, with bounded waiting.
 - **BusyBox-Compatible Shell:** Uses POSIX-style shell constructs suitable for OpenWrt BusyBox `ash`, plus standard OpenWrt utilities and the packages listed below.
@@ -29,7 +37,7 @@ Canonical target definitions are maintained in the [pingmon-backend](https://git
 ```text
 +-----------------------+      WireGuard      +----------------------------+
 |    OpenWrt Router     | ------------------> |      Pingmon Backend       |
-|  fping (10s probes)   |    2-min batches    |  Python Ingest + RRDtool   |
+|  fping (8s intervals)   |    2-min batches    |  Python Ingest + RRDtool   |
 +-----------------------+                     +-------------+--------------+
                                                             |
                                                             | Hourly PNG + JSON
@@ -80,6 +88,8 @@ opkg install fping curl wireguard-tools
 ```
 
 The scripts also use OpenWrt/BusyBox utilities such as `awk`, `nslookup`, `logger`, `ifstatus`, and `ubus`. A working WireGuard tunnel and route to the backend container are required for delivery.
+
+**WireGuard Requirement:** Tunnel configuration, routing, and key management are managed separately and are not included in this repository.
 
 ---
 
