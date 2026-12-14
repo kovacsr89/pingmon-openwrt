@@ -1,0 +1,16 @@
+# Local overrides & secrets
+.env
+*.local
+*.conf.local
+
+# OpenWrt runtime state & temporary files
+*.log
+*.map
+*.cache
+*.tmp*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

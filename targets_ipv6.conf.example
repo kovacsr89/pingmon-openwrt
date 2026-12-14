@@ -1,0 +1,13 @@
+# Pingmon IPv6 Target Configuration Example
+# Format: group|id|host|label
+#
+# Note: Canonical target lists are maintained in the pingmon-backend repository (config/).
+# Whitespace is not allowed in group, id, or host fields.
+
+# Public DNS / CDN anycast endpoints (static IPv6)
+dns|cloudflare_primary|2606:4700:4700::1111|Cloudflare DNS (IPv6)
+dns|google_primary|2001:4860:4860::8888|Google Public DNS (IPv6)
+
+# Cloud & backbone endpoints (hostnames resolved via AAAA DNS)
+aws|eu_central_1|ec2.eu-central-1.amazonaws.com|AWS Frankfurt (eu-central-1)
+gcp|europe_west3|europe-west3-gce.cloud.google.com|Google Cloud Frankfurt (europe-west3)

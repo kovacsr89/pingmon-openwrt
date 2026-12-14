@@ -1,0 +1,13 @@
+# Pingmon IPv4 Target Configuration Example
+# Format: group|id|host|label
+#
+# Note: Canonical target lists are maintained in the pingmon-backend repository (config/).
+# Whitespace is not allowed in group, id, or host fields.
+
+# Public DNS / CDN anycast endpoints (static IPv4)
+dns|cloudflare_primary|1.1.1.1|Cloudflare DNS (1.1.1.1)
+dns|google_primary|8.8.8.8|Google Public DNS (8.8.8.8)
+
+# Cloud & backbone endpoints (hostnames resolved via DNS)
+aws|eu_central_1|ec2.eu-central-1.amazonaws.com|AWS Frankfurt (eu-central-1)
+gcp|europe_west3|europe-west3-gce.cloud.google.com|Google Cloud Frankfurt (europe-west3)
