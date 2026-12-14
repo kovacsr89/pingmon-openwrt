@@ -24,6 +24,24 @@ Canonical target definitions are maintained in the [pingmon-backend](https://git
 
 ---
 
+## System Architecture
+
+```text
++-----------------------+      WireGuard      +----------------------------+
+|    OpenWrt Router     | ------------------> |      Pingmon Backend       |
+|  fping (10s probes)   |    2-min batches    |  Python Ingest + RRDtool   |
++-----------------------+                     +-------------+--------------+
+                                                            |
+                                                            | Hourly PNG + JSON
+                                                            v
++-----------------------+     R2 Binding      +----------------------------+
+|    Web Browser UI     | <------------------ |   Cloudflare Pages & R2    |
+|  (pingmon.pages.dev)  |    /charts & /api   |    Zero-egress storage     |
++-----------------------+                     +----------------------------+
+```
+
+---
+
 ## Repository Structure
 
 ```text
