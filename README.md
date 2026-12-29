@@ -26,7 +26,7 @@ Canonical target definitions are maintained in the [pingmon-backend](https://git
 
 - **Dual-Stack Parallel Probing (`measure.sh`):** Runs IPv4 (`fping -4`) and IPv6 (`fping -6`) probes concurrently, with 12 samples per target per two-minute cycle.
 - **Resilient Rolling Buffer:** Stores up to 8,640 timestamped sample rows per protocol (24 hours at 10-second resolution) in `/tmp`. Tracks the last successfully delivered timestamp and sends pending data in batches of up to 60 rows after temporary WireGuard or VPS interruptions. The `/tmp` buffer is temporary and does not survive router reboots; this avoids unnecessary flash writes.
-- **Parallel IP-Sticky DNS Resolver (`resolve.sh`):** Uses up to 32 concurrent `nslookup` workers, retains a previously selected address when still present among multiple A/AAAA answers, and falls back to a prior address if DNS resolution fails.
+- **Parallel IP-Sticky DNS Resolver (`resolve.sh`):** Verifies WAN readiness (`ifstatus`/`ubus`) before querying, runs a short parallel DNS probe when the map file is missing or empty (leaving the map unchanged and exiting `0` if skipped), uses up to 32 concurrent `nslookup` workers (`-type=A`/`-type=AAAA`), retains a previously selected address when still present among multiple answers, and falls back to a prior address if resolution fails. It only waits for an active measurement cycle before swapping the map if the generated map actually changed.
 - **Coordinated PPPoE Maintenance (`pppoe-restart.sh`):** Optional scheduled reconnection using atomic `mkdir` locks to coordinate with measurements and DNS updates, with bounded waiting.
 - **BusyBox-Compatible Shell:** Uses POSIX-style shell constructs suitable for OpenWrt BusyBox `ash`, plus standard OpenWrt utilities and the packages listed below.
 
@@ -149,6 +149,8 @@ The addresses above reflect the Pingmon deployment topology. Adjust the ingest U
    /etc/pingmon/resolve.sh
    ```
 
+   When the map file does not yet exist (or is empty), `resolve.sh` runs an initial DNS probe before reading `targets_*.conf` — even if all targets are static IP addresses. On networks outside the default ISP setup, set the `DNS_SERVER_*` variables (and `DNS_PROBE_EXPECTED_*` if you override `DNS_PROBE_HOST`) to reachable servers; otherwise the probe logs `ISP DNS probe failed; leaving map unchanged` and skips creating the map.
+
 3. **Configure scheduled tasks** using `crontab -e` or LuCI → System → Scheduled Tasks:
 
    ```cron
@@ -171,12 +173,23 @@ The scripts expose environment-variable overrides for their deployment-specific 
 | :--- | :--- | :--- | :--- |
 | `VPS_URL_IPV4` | `measure.sh` | Backend IPv4 ingest URL | `http://172.19.1.2:8080/ingest/ipv4` |
 | `VPS_URL_IPV6` | `measure.sh` | Backend IPv6 ingest URL | `http://172.19.1.2:8080/ingest/ipv6` |
-| `WAN_INTERFACE` | `measure.sh`, `pppoe-restart.sh` | Logical IPv4 WAN interface | `wan` |
-| `WAN6_INTERFACE` | `measure.sh`, `pppoe-restart.sh` | Logical IPv6 WAN interface | `wan_6` |
+| `WAN_INTERFACE` | `measure.sh`, `resolve.sh`, `pppoe-restart.sh` | Logical IPv4 WAN interface | `wan` |
+| `WAN6_INTERFACE` | `measure.sh`, `resolve.sh`, `pppoe-restart.sh` | Logical IPv6 WAN interface | `wan_6` |
 | `MAX_LINES` | `measure.sh` | Maximum buffered sample rows per protocol | `8640` |
 | `BATCH_LINES` | `measure.sh` | Maximum rows per HTTP upload batch | `60` |
 | `MAX_PARALLEL` | `resolve.sh` | Concurrent DNS lookup workers | `32` |
 | `CACHE_TTL` | `resolve.sh` | DNS cache lifetime in seconds (`0` disables) | `0` |
+| `DNS_PROBE_HOST` | `resolve.sh` | Hostname used for the initial DNS readiness probe | `k.root-servers.net` |
+| `DNS_PROBE_EXPECTED_IPV4` | `resolve.sh` | Expected IPv4 answer for the DNS probe | `193.0.14.129` |
+| `DNS_PROBE_EXPECTED_IPV6` | `resolve.sh` | Expected IPv6 answer for the DNS probe | `2001:7fd::1` |
+| `DNS_SERVER_IPV4_PRIMARY` | `resolve.sh` | Primary IPv4 DNS server for the probe (ISP-specific) | `84.2.44.1` |
+| `DNS_SERVER_IPV4_SECONDARY` | `resolve.sh` | Secondary IPv4 DNS server for the probe (ISP-specific) | `84.2.46.1` |
+| `DNS_SERVER_IPV6_PRIMARY` | `resolve.sh` | Primary IPv6 DNS server for the probe (ISP-specific) | `2001:4c48:1::1` |
+| `DNS_SERVER_IPV6_SECONDARY` | `resolve.sh` | Secondary IPv6 DNS server for the probe (ISP-specific) | `2001:4c48:2::1` |
+
+> **Note:** `DNS_PROBE_EXPECTED_*` and `DNS_SERVER_*` use `${VAR-default}` semantics, so explicitly setting them to an empty string does **not** restore their default values. If `DNS_PROBE_EXPECTED_*` is empty, or if both DNS servers for a family are empty, the initial probe fails and leaves the map unchanged. `DNS_PROBE_HOST` uses `${VAR:-default}`, so an empty value falls back to `k.root-servers.net`. The default probe DNS servers are ISP-specific (Magyar Telekom); override them for other networks.
+
+> **Locking Note:** Without external `flock`, `resolve.sh` uses `mkdir`-based locks with a wall-clock `date +%s` acquisition budget. Two minor theoretical trade-offs apply: an NTP clock jump during lock wait can shorten or extend the timeout, and stale-lock removal has a narrow race window if a process releases the lock between the second PID check and cleanup. If a process terminates abruptly (e.g., `SIGKILL`) while holding `${LOCK_DIR}.recover`, later runs log a timeout referencing that directory for manual inspection.
 
 ---
 

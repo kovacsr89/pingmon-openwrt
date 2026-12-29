@@ -22,6 +22,15 @@ PPPOE_RESTART_LOCK_DIR="${PPPOE_RESTART_LOCK_DIR:-/tmp/pppoe_restart.lock.d}"
 WAIT_SECONDS="${WAIT_SECONDS:-5}"
 MAX_WAIT_SECONDS="${MAX_WAIT_SECONDS:-105}"
 LOG_TAG="${LOG_TAG:-pingmon-resolve}"
+WAN_INTERFACE="${WAN_INTERFACE:-wan}"
+WAN6_INTERFACE="${WAN6_INTERFACE:-wan_6}"
+DNS_PROBE_HOST="${DNS_PROBE_HOST:-k.root-servers.net}"
+DNS_PROBE_EXPECTED_IPV4="${DNS_PROBE_EXPECTED_IPV4-193.0.14.129}"
+DNS_PROBE_EXPECTED_IPV6="${DNS_PROBE_EXPECTED_IPV6-2001:7fd::1}"
+DNS_SERVER_IPV4_PRIMARY="${DNS_SERVER_IPV4_PRIMARY-84.2.44.1}"
+DNS_SERVER_IPV4_SECONDARY="${DNS_SERVER_IPV4_SECONDARY-84.2.46.1}"
+DNS_SERVER_IPV6_PRIMARY="${DNS_SERVER_IPV6_PRIMARY-2001:4c48:1::1}"
+DNS_SERVER_IPV6_SECONDARY="${DNS_SERVER_IPV6_SECONDARY-2001:4c48:2::1}"
 
 TMP_DIR="${TMPDIR:-/tmp}/pingmon_resolve.$$"
 CURRENT_TMP_MAP=""
@@ -31,6 +40,88 @@ LOCK_OWNED=0
 RECOVERY_LOCK_OWNED=0
 OVERALL_RC=0
 
+# Közös awk segédfüggvények IPv4/IPv6 validáláshoz és normalizáláshoz
+AWK_IP_HELPERS='
+function is_ipv4(str,    n, oct, i) {
+    n = split(str, oct, ".")
+    if (n != 4) return 0
+    for (i = 1; i <= 4; i++) {
+        if (oct[i] !~ /^(0|[1-9][0-9]*)$/ || oct[i] + 0 > 255) return 0
+    }
+    return 1
+}
+
+function is_ipv6_pure(str,    idx, left, right, n, grp, i, l_cnt, r_cnt) {
+    if (str == "" || index(str, ":::") > 0) return 0
+    idx = index(str, "::")
+    if (idx > 0) {
+        left = substr(str, 1, idx - 1)
+        right = substr(str, idx + 2)
+        if (index(right, "::") > 0) return 0
+        if (left ~ /^:/ || left ~ /:$/ || right ~ /^:/ || right ~ /:$/) return 0
+
+        l_cnt = 0
+        if (left != "") {
+            l_cnt = split(left, grp, ":")
+            for (i = 1; i <= l_cnt; i++) {
+                if (grp[i] !~ /^[0-9A-Fa-f][0-9A-Fa-f]?[0-9A-Fa-f]?[0-9A-Fa-f]?$/) return 0
+            }
+        }
+
+        r_cnt = 0
+        if (right != "") {
+            r_cnt = split(right, grp, ":")
+            for (i = 1; i <= r_cnt; i++) {
+                if (grp[i] !~ /^[0-9A-Fa-f][0-9A-Fa-f]?[0-9A-Fa-f]?[0-9A-Fa-f]?$/) return 0
+            }
+        }
+
+        return (l_cnt + r_cnt <= 7) ? 1 : 0
+    }
+
+    n = split(str, grp, ":")
+    if (n != 8) return 0
+    for (i = 1; i <= 8; i++) {
+        if (grp[i] !~ /^[0-9A-Fa-f][0-9A-Fa-f]?[0-9A-Fa-f]?[0-9A-Fa-f]?$/) return 0
+    }
+    return 1
+}
+
+function is_ipv6(str, allow_zone,    z_idx, i, last_colon, v6_prefix, v4_part) {
+    if (allow_zone) {
+        z_idx = index(str, "%")
+        if (z_idx > 0) {
+            if (substr(str, z_idx + 1) !~ /^[A-Za-z0-9_.-]+$/) return 0
+            str = substr(str, 1, z_idx - 1)
+        }
+    }
+    if (index(str, ".") > 0) {
+        if (index(str, ":::") > 0) return 0
+        last_colon = 0
+        for (i = length(str); i >= 1; i--) {
+            if (substr(str, i, 1) == ":") {
+                last_colon = i
+                break
+            }
+        }
+        if (last_colon == 0) return 0
+        v6_prefix = substr(str, 1, last_colon - 1)
+        v4_part = substr(str, last_colon + 1)
+        if (!is_ipv4(v4_part)) return 0
+        return is_ipv6_pure(v6_prefix ":0:0")
+    }
+    return is_ipv6_pure(str)
+}
+
+function valid_addr(str, allow_zone) {
+    return (family == "ipv6") ? is_ipv6(str, allow_zone) : is_ipv4(str)
+}
+
+function norm_addr(str) {
+    return (family == "ipv6") ? tolower(str) : str
+}
+'
+
 log_error() {
     logger -p user.err -t "$LOG_TAG" -- "$*"
 }
@@ -39,9 +130,16 @@ log_warning() {
     logger -p user.warn -t "$LOG_TAG" -- "$*"
 }
 
-cleanup() {
+# Az aktuális címcsalád ideiglenes map- és cache-fájljainak törlése
+clear_family_tmp() {
     [ -n "$CURRENT_TMP_MAP" ] && rm -f "$CURRENT_TMP_MAP"
     [ -n "$CURRENT_TMP_CACHE" ] && rm -f "$CURRENT_TMP_CACHE"
+    CURRENT_TMP_MAP=""
+    CURRENT_TMP_CACHE=""
+}
+
+cleanup() {
+    clear_family_tmp
     rm -rf "$TMP_DIR"
     if [ "$LOCK_OWNED" -eq 1 ]; then
         rm -rf "$LOCK_DIR"
@@ -78,7 +176,7 @@ done
 for num_var_name in CACHE_TTL MAX_RETRY_HOSTS DNS_RETRY_DELAY MAX_WAIT_SECONDS; do
     eval "num_var_val=\$$num_var_name"
     case "$num_var_val" in
-        ''|*[!0-9]*)
+        ''|0[0-9]*|*[!0-9]*)
             log_error "$num_var_name must be a non-negative integer"
             exit 1
             ;;
@@ -88,12 +186,20 @@ done
 for pos_var_name in MAX_PARALLEL WAIT_SECONDS; do
     eval "pos_var_val=\$$pos_var_name"
     case "$pos_var_val" in
-        ''|0|*[!0-9]*)
+        ''|0|0[0-9]*|*[!0-9]*)
             log_error "$pos_var_name must be a positive integer"
             exit 1
             ;;
     esac
 done
+
+# Címcsalád hozzáadása ismétlődés nélkül
+add_family() {
+    case " $FAMILIES_TO_RUN " in
+        *" $1 "*) ;;
+        *) FAMILIES_TO_RUN="${FAMILIES_TO_RUN:+$FAMILIES_TO_RUN }$1" ;;
+    esac
+}
 
 FAMILIES_TO_RUN=""
 if [ "$#" -eq 0 ]; then
@@ -102,10 +208,11 @@ else
     for arg in "$@"; do
         case "$arg" in
             ipv4|ipv6)
-                FAMILIES_TO_RUN="$FAMILIES_TO_RUN $arg"
+                add_family "$arg"
                 ;;
             all)
-                FAMILIES_TO_RUN="$FAMILIES_TO_RUN ipv4 ipv6"
+                add_family ipv4
+                add_family ipv6
                 ;;
             *)
                 log_error "Invalid address family argument: $arg (expected: ipv4, ipv6, all)"
@@ -116,66 +223,73 @@ else
 fi
 
 acquire_lock() {
-    if mkdir "$LOCK_DIR" 2>/dev/null; then
-        LOCK_OWNED=1
-        printf '%s\n' "$$" > "$LOCK_DIR/pid"
-        return 0
-    fi
-
-    old_pid=""
-    [ -r "$LOCK_DIR/pid" ] && read -r old_pid < "$LOCK_DIR/pid" 2>/dev/null
-    case "$old_pid" in
-        ''|0|*[!0-9]*)
-            ;;
-        *)
-            if kill -0 "$old_pid" 2>/dev/null; then
-                log_warning "Another resolver instance is already running (PID=$old_pid); waiting for it to finish"
-                waited=0
-                while kill -0 "$old_pid" 2>/dev/null; do
-                    if [ "$MAX_WAIT_SECONDS" -gt 0 ] && [ "$waited" -ge "$MAX_WAIT_SECONDS" ]; then
-                        log_error "Timed out after ${waited}s waiting for running resolver (PID=$old_pid)"
-                        exit 1
-                    fi
-                    sleep "$WAIT_SECONDS"
-                    waited=$((waited + WAIT_SECONDS))
-                done
-                exit 0
+    # Egyetlen falióra-alapú időkeret a teljes lock-szerzésre, a helyreállítással együtt.
+    lock_start=$(date +%s)
+    while :; do
+        if mkdir "$LOCK_DIR" 2>/dev/null; then
+            LOCK_OWNED=1
+            if ! printf '%s\n' "$$" > "$LOCK_DIR/pid"; then
+                log_error "Could not write resolver lock PID file: $LOCK_DIR/pid"
+                exit 1
             fi
-            ;;
-    esac
+            return 0
+        fi
 
-    # Kizarolag mkdir alapjan szerezheto meg a helyreallitasi lock.
-    # Beragadt .recover eseten nem veszunk at lockot automatikusan.
-    if ! mkdir "${LOCK_DIR}.recover" 2>/dev/null; then
-        log_warning "Resolver recovery lock exists; skipping (manual inspection may be needed): ${LOCK_DIR}.recover"
-        exit 0
-    fi
-    RECOVERY_LOCK_OWNED=1
+        lock_now=$(date +%s)
+        if [ "$MAX_WAIT_SECONDS" -gt 0 ] &&
+           [ $((lock_now - lock_start)) -ge "$MAX_WAIT_SECONDS" ]; then
+            if [ -d "${LOCK_DIR}.recover" ]; then
+                log_error "Timed out waiting for resolver lock after ${MAX_WAIT_SECONDS}s; recovery lock exists: ${LOCK_DIR}.recover (manual inspection required)"
+            else
+                log_error "Timed out waiting for resolver lock after ${MAX_WAIT_SECONDS}s"
+            fi
+            return 1
+        fi
 
-    # A recovery lock birtokaban ujraellenorizzuk a resolver PID-jet.
-    old_pid=""
-    [ -r "$LOCK_DIR/pid" ] && read -r old_pid < "$LOCK_DIR/pid" 2>/dev/null
-    case "$old_pid" in
-        ''|0|*[!0-9]*) ;;
-        *) if kill -0 "$old_pid" 2>/dev/null; then
-               exit 0
-           fi ;;
-    esac
+        old_pid=""
+        if [ -r "$LOCK_DIR/pid" ]; then
+            read -r old_pid 2>/dev/null < "$LOCK_DIR/pid" || true
+        fi
+        case "$old_pid" in
+            ''|0|0[0-9]*|*[!0-9]*) ;;
+            *)
+                if kill -0 "$old_pid" 2>/dev/null; then
+                    sleep "$WAIT_SECONDS"
+                    continue
+                fi
+                ;;
+        esac
 
-    log_warning "Removing stale resolver lock (PID=${old_pid:-unknown})"
-    rm -rf "$LOCK_DIR"
-    if mkdir "$LOCK_DIR" 2>/dev/null; then
-        LOCK_OWNED=1
-        if ! printf '%s\n' "$$" > "$LOCK_DIR/pid"; then
-            log_error "Could not write resolver lock PID file: $LOCK_DIR/pid"
-            exit 1
+        # A helyreállítási lock sorba rendezi a beragadt lock takarítását a versengő példányok között.
+        if ! mkdir "${LOCK_DIR}.recover" 2>/dev/null; then
+            sleep "$WAIT_SECONDS"
+            continue
+        fi
+        RECOVERY_LOCK_OWNED=1
+        # Türelmi idő egy frissen létrehozott lock-könyvtár PID-jének kiírásához.
+        sleep 1
+        old_pid=""
+        if [ -r "$LOCK_DIR/pid" ]; then
+            read -r old_pid 2>/dev/null < "$LOCK_DIR/pid" || true
+        fi
+        case "$old_pid" in
+            ''|0|0[0-9]*|*[!0-9]*) ;;
+            *)
+                if kill -0 "$old_pid" 2>/dev/null; then
+                    rmdir "${LOCK_DIR}.recover" 2>/dev/null || true
+                    RECOVERY_LOCK_OWNED=0
+                    continue
+                fi
+                ;;
+        esac
+        # Csak élő tulajdonos nélküli lock távolítható el.
+        if [ -d "$LOCK_DIR" ]; then
+            log_warning "Removing stale resolver lock (PID=${old_pid:-unknown})"
+            rm -rf "$LOCK_DIR"
         fi
         rmdir "${LOCK_DIR}.recover" 2>/dev/null || true
         RECOVERY_LOCK_OWNED=0
-        return 0
-    fi
-    log_error "Could not acquire resolver lock: $LOCK_DIR"
-    exit 1
+    done
 }
 
 wait_for_pingmon() {
@@ -186,10 +300,12 @@ wait_for_pingmon() {
 
     while [ -f "$pid_file" ]; do
         pid=""
-        read -r pid < "$pid_file" 2>/dev/null
+        if ! read -r pid 2>/dev/null < "$pid_file"; then
+            [ -e "$pid_file" ] || break
+        fi
 
         case "$pid" in
-            ''|0|*[!0-9]*)
+            ''|0|0[0-9]*|*[!0-9]*)
                 log_warning "[$family] Invalid pingmon PID file; aborting wait: $pid_file"
                 break
                 ;;
@@ -198,7 +314,7 @@ wait_for_pingmon() {
         # Ha maga a mérőszkript indította ezt a resolvert (pl. reboot után),
         # nem szabad a szülőfolyamatra várni, különben holtpont alakulna ki.
         case "${PPID:-}" in
-            ''|0|*[!0-9]*)
+            ''|0|0[0-9]*|*[!0-9]*)
                 ;;
             *)
                 if [ "$pid" -eq "$PPID" ]; then
@@ -240,7 +356,7 @@ run_parallel_queries() {
         if [ "$family" = "ipv6" ]; then
             nslookup -type=AAAA "$h_name" >"$work_dir/raw.$h_idx" 2>&1 &
         else
-            nslookup "$h_name" >"$work_dir/raw.$h_idx" 2>&1 &
+            nslookup -type=A "$h_name" >"$work_dir/raw.$h_idx" 2>&1 &
         fi
         job_count=$((job_count + 1))
         if [ "$job_count" -ge "$MAX_PARALLEL" ]; then
@@ -258,95 +374,15 @@ parse_nslookup_batch() {
     emit_retry=$4
     retry_limit=$5
 
-    awk -F'|' -v family="$family" -v tmp_dir="$work_dir" -v emit_retry="$emit_retry" -v retry_limit="$retry_limit" '
-        function is_ipv4(str,    n, oct, i) {
-            n = split(str, oct, ".")
-            if (n != 4) return 0
-            for (i = 1; i <= 4; i++) {
-                if (oct[i] !~ /^(0|[1-9][0-9]*)$/ || oct[i] + 0 > 255) return 0
-            }
-            return 1
-        }
-
-        function is_ipv6_pure(str,    idx, left, right, n, grp, i, l_cnt, r_cnt) {
-            if (str == "" || index(str, ":::") > 0) return 0
-            idx = index(str, "::")
-            if (idx > 0) {
-                left = substr(str, 1, idx - 1)
-                right = substr(str, idx + 2)
-                if (index(right, "::") > 0) return 0
-                if (left ~ /^:/ || left ~ /:$/ || right ~ /^:/ || right ~ /:$/) return 0
-
-                l_cnt = 0
-                if (left != "") {
-                    l_cnt = split(left, grp, ":")
-                    for (i = 1; i <= l_cnt; i++) {
-                        if (grp[i] !~ /^[0-9A-Fa-f][0-9A-Fa-f]?[0-9A-Fa-f]?[0-9A-Fa-f]?$/) return 0
-                    }
-                }
-
-                r_cnt = 0
-                if (right != "") {
-                    r_cnt = split(right, grp, ":")
-                    for (i = 1; i <= r_cnt; i++) {
-                        if (grp[i] !~ /^[0-9A-Fa-f][0-9A-Fa-f]?[0-9A-Fa-f]?[0-9A-Fa-f]?$/) return 0
-                    }
-                }
-
-                return (l_cnt + r_cnt <= 7) ? 1 : 0
-            }
-
-            n = split(str, grp, ":")
-            if (n != 8) return 0
-            for (i = 1; i <= 8; i++) {
-                if (grp[i] !~ /^[0-9A-Fa-f][0-9A-Fa-f]?[0-9A-Fa-f]?[0-9A-Fa-f]?$/) return 0
-            }
-            return 1
-        }
-
-        function is_ipv6(str,    i, last_colon, v6_prefix, v4_part) {
-            if (index(str, ".") > 0) {
-                if (index(str, ":::") > 0) return 0
-                last_colon = 0
-                for (i = length(str); i >= 1; i--) {
-                    if (substr(str, i, 1) == ":") {
-                        last_colon = i
-                        break
-                    }
-                }
-                if (last_colon == 0) return 0
-                v6_prefix = substr(str, 1, last_colon - 1)
-                v4_part = substr(str, last_colon + 1)
-                if (!is_ipv4(v4_part)) return 0
-                if (v6_prefix == ":") return is_ipv6_pure("::0:0")
-                if (v6_prefix ~ /:$/) return is_ipv6_pure(v6_prefix ":0:0")
-                return is_ipv6_pure(v6_prefix ":0:0")
-            }
-            return is_ipv6_pure(str)
-        }
-
-        function valid_addr(str) {
-            return (family == "ipv6") ? is_ipv6(str) : is_ipv4(str)
-        }
-
-        function norm_addr(str) {
-            return (family == "ipv6") ? tolower(str) : str
-        }
-
-        function parse_one(h_idx,    raw_file, out_file, sample_file, line, answer, ip_norm, seen, found, raw_concat) {
+    awk -F'|' -v family="$family" -v tmp_dir="$work_dir" -v emit_retry="$emit_retry" -v retry_limit="$retry_limit" "$AWK_IP_HELPERS"'
+        function parse_one(h_idx,    raw_file, out_file, line, answer, ip_norm, seen, found) {
             raw_file = tmp_dir "/raw." h_idx
             out_file = tmp_dir "/parsed." h_idx
-            sample_file = tmp_dir "/sample." h_idx
             answer = 0
             found = 0
-            raw_concat = ""
             split("", seen)
 
-            printf "" > out_file
             while ((getline line < raw_file) > 0) {
-                if (line ~ /[^[:space:]]/) {
-                    raw_concat = (raw_concat == "") ? line : raw_concat " | " line
-                }
                 if (line ~ /^Name:[[:space:]]*/) {
                     answer = 1
                     continue
@@ -354,21 +390,18 @@ parse_nslookup_batch() {
                 if (answer && line ~ /^Address([[:space:]][0-9]+)?:[[:space:]]*/) {
                     sub(/^Address([[:space:]][0-9]+)?:[[:space:]]*/, "", line)
                     sub(/[[:space:]]+$/, "", line)
-                    if (valid_addr(line)) {
+                    if (valid_addr(line, 0)) {
                         ip_norm = norm_addr(line)
                         if (!seen[ip_norm]++) {
-                            print ip_norm >> out_file
+                            print ip_norm > out_file
                             found = 1
                         }
                     }
                 }
             }
             close(raw_file)
-            close(out_file)
-
-            if (!found) {
-                printf "%s\n", substr(raw_concat, 1, 240) > sample_file
-                close(sample_file)
+            if (found) {
+                close(out_file)
             }
             return found
         }
@@ -382,6 +415,87 @@ parse_nslookup_batch() {
     ' "$query_list_file"
 }
 
+is_iface_active() {
+    iface=$1
+    addr_family=$2
+    [ -n "$iface" ] || return 1
+    if command -v ifstatus >/dev/null 2>&1; then
+        status_json=$(ifstatus "$iface" 2>/dev/null) || return 1
+    elif command -v ubus >/dev/null 2>&1; then
+        status_json=$(ubus call "network.interface.$iface" status 2>/dev/null) || return 1
+    else
+        return 1
+    fi
+    [ -n "$status_json" ] || return 1
+    printf '%s\n' "$status_json" | awk -v fam="$addr_family" '
+        { s = s "\n" $0 }
+        END {
+            if (s !~ /"up"[[:space:]]*:[[:space:]]*true/) exit 1
+            if (fam == "ipv4")
+                exit (s ~ /"ipv4-address"[[:space:]]*:[[:space:]]*\[[^]]*"address"[[:space:]]*:/) ? 0 : 1
+            if (fam == "ipv6")
+                exit (s ~ /"ipv6-(address|prefix)"[[:space:]]*:[[:space:]]*\[[^]]*"address"[[:space:]]*:/) ? 0 : 1
+            exit 1
+        }
+    '
+}
+
+# Párhuzamos DNS-próba közös 2 másodperces időablakkal; külső timeout nélkül.
+# Minden elindított nslookup folyamatot leállít és megvár, mielőtt visszatér.
+dns_probe() (
+    probe_family=$1
+    if [ "$probe_family" = "ipv6" ]; then
+        probe_type=AAAA
+        expected_ip=$DNS_PROBE_EXPECTED_IPV6
+        primary_server=$DNS_SERVER_IPV6_PRIMARY
+        secondary_server=$DNS_SERVER_IPV6_SECONDARY
+    else
+        probe_type=A
+        expected_ip=$DNS_PROBE_EXPECTED_IPV4
+        primary_server=$DNS_SERVER_IPV4_PRIMARY
+        secondary_server=$DNS_SERVER_IPV4_SECONDARY
+    fi
+    probe_dir="$TMP_DIR/probe_$probe_family"
+    mkdir -p "$probe_dir" || return 1
+    [ -n "$DNS_PROBE_HOST" ] && [ -n "$expected_ip" ] || return 1
+    [ -n "$primary_server" ] || [ -n "$secondary_server" ] || return 1
+    probe_pid1=""
+    probe_pid2=""
+    if [ -n "$primary_server" ]; then
+        nslookup -type="$probe_type" "$DNS_PROBE_HOST" "$primary_server" \
+            >"$probe_dir/primary" 2>&1 &
+        probe_pid1=$!
+    else
+        : > "$probe_dir/primary"
+    fi
+    if [ -n "$secondary_server" ]; then
+        nslookup -type="$probe_type" "$DNS_PROBE_HOST" "$secondary_server" \
+            >"$probe_dir/secondary" 2>&1 &
+        probe_pid2=$!
+    else
+        : > "$probe_dir/secondary"
+    fi
+    trap 'for p in $probe_pid1 $probe_pid2; do kill -KILL "$p" 2>/dev/null || true; done; for p in $probe_pid1 $probe_pid2; do wait "$p" 2>/dev/null || true; done; exit 1' HUP INT TERM
+    sleep 2
+    for p in $probe_pid1 $probe_pid2; do
+        kill -KILL "$p" 2>/dev/null || true
+    done
+    for p in $probe_pid1 $probe_pid2; do
+        wait "$p" 2>/dev/null || true
+    done
+    trap - HUP INT TERM
+    awk -v expected="$expected_ip" '
+        FNR == 1 { answer=0 }
+        /^Name:[[:space:]]*/ { answer=1; next }
+        answer && /^Address([[:space:]][0-9]+)?:[[:space:]]*/ {
+            sub(/^Address([[:space:]][0-9]+)?:[[:space:]]*/, "", $0)
+            sub(/[[:space:]]+$/, "", $0)
+            if (tolower($0) == tolower(expected)) found=1
+        }
+        END { exit found ? 0 : 1 }
+    ' "$probe_dir/primary" "$probe_dir/secondary"
+)
+
 resolve_family() {
     family=$1
 
@@ -390,11 +504,25 @@ resolve_family() {
         resolved_map="$RESOLVED_MAP_IPV6"
         cache_file="$CACHE_FILE_IPV6"
         pingmon_pid_file="$PINGMON_PID_FILE_IPV6"
+        wan_iface="$WAN6_INTERFACE"
     else
         targets_file="$TARGETS_FILE_IPV4"
         resolved_map="$RESOLVED_MAP_IPV4"
         cache_file="$CACHE_FILE_IPV4"
         pingmon_pid_file="$PINGMON_PID_FILE_IPV4"
+        wan_iface="$WAN_INTERFACE"
+    fi
+
+    if ! is_iface_active "$wan_iface" "$family"; then
+        log_warning "[$family] WAN not ready; skipping resolver"
+        return 0
+    fi
+    # DNS-próba csak hiányzó vagy üres map esetén fut.
+    if [ ! -s "$resolved_map" ]; then
+        if ! dns_probe "$family"; then
+            log_warning "[$family] ISP DNS probe failed; leaving map unchanged"
+            return 0
+        fi
     fi
 
     work_dir="$TMP_DIR/$family"
@@ -413,34 +541,26 @@ resolve_family() {
 
     if [ -s "$resolved_map" ]; then
         if ! wait_for_pingmon "$pingmon_pid_file" "$family"; then
-            rm -f "$tmp_map" "$tmp_cache"
-            CURRENT_TMP_MAP=""
-            CURRENT_TMP_CACHE=""
+            clear_family_tmp
             return 1
         fi
     fi
 
     if [ ! -r "$targets_file" ]; then
         log_error "[$family] Targets file is missing or unreadable: $targets_file"
-        rm -f "$tmp_map" "$tmp_cache"
-        CURRENT_TMP_MAP=""
-        CURRENT_TMP_CACHE=""
+        clear_family_tmp
         return 1
     fi
 
     if ! mkdir -p "$work_dir"; then
         log_error "[$family] Could not create temporary directory: $work_dir"
-        rm -f "$tmp_map" "$tmp_cache"
-        CURRENT_TMP_MAP=""
-        CURRENT_TMP_CACHE=""
+        clear_family_tmp
         return 1
     fi
 
     if ! : > "$tmp_map"; then
         log_error "[$family] Could not create temporary map file: $tmp_map"
-        rm -f "$tmp_map" "$tmp_cache"
-        CURRENT_TMP_MAP=""
-        CURRENT_TMP_CACHE=""
+        clear_family_tmp
         return 1
     fi
 
@@ -452,88 +572,7 @@ resolve_family() {
 
     # 1. Konfiguráció validálása, duplikációk szűrése és élő cache-bejegyzések leválogatása
     plan_file="$work_dir/plan.tsv"
-    awk -F'|' -v family="$family" -v cache_file="$cache_file" -v cache_ttl="$CACHE_TTL" -v now="$now_epoch" '
-        function is_ipv4(str,    n, oct, i) {
-            n = split(str, oct, ".")
-            if (n != 4) return 0
-            for (i = 1; i <= 4; i++) {
-                if (oct[i] !~ /^(0|[1-9][0-9]*)$/ || oct[i] + 0 > 255) return 0
-            }
-            return 1
-        }
-
-        function is_ipv6_pure(str,    idx, left, right, n, grp, i, l_cnt, r_cnt) {
-            if (str == "" || index(str, ":::") > 0) return 0
-            idx = index(str, "::")
-            if (idx > 0) {
-                left = substr(str, 1, idx - 1)
-                right = substr(str, idx + 2)
-                if (index(right, "::") > 0) return 0
-                if (left ~ /^:/ || left ~ /:$/ || right ~ /^:/ || right ~ /:$/) return 0
-
-                l_cnt = 0
-                if (left != "") {
-                    l_cnt = split(left, grp, ":")
-                    for (i = 1; i <= l_cnt; i++) {
-                        if (grp[i] !~ /^[0-9A-Fa-f][0-9A-Fa-f]?[0-9A-Fa-f]?[0-9A-Fa-f]?$/) return 0
-                    }
-                }
-
-                r_cnt = 0
-                if (right != "") {
-                    r_cnt = split(right, grp, ":")
-                    for (i = 1; i <= r_cnt; i++) {
-                        if (grp[i] !~ /^[0-9A-Fa-f][0-9A-Fa-f]?[0-9A-Fa-f]?[0-9A-Fa-f]?$/) return 0
-                    }
-                }
-
-                return (l_cnt + r_cnt <= 7) ? 1 : 0
-            }
-
-            n = split(str, grp, ":")
-            if (n != 8) return 0
-            for (i = 1; i <= 8; i++) {
-                if (grp[i] !~ /^[0-9A-Fa-f][0-9A-Fa-f]?[0-9A-Fa-f]?[0-9A-Fa-f]?$/) return 0
-            }
-            return 1
-        }
-
-        function is_ipv6(str, allow_zone,    z_idx, i, last_colon, v6_prefix, v4_part) {
-            if (allow_zone) {
-                z_idx = index(str, "%")
-                if (z_idx > 0) {
-                    if (substr(str, z_idx + 1) !~ /^[A-Za-z0-9_.-]+$/) return 0
-                    str = substr(str, 1, z_idx - 1)
-                }
-            }
-            if (index(str, ".") > 0) {
-                if (index(str, ":::") > 0) return 0
-                last_colon = 0
-                for (i = length(str); i >= 1; i--) {
-                    if (substr(str, i, 1) == ":") {
-                        last_colon = i
-                        break
-                    }
-                }
-                if (last_colon == 0) return 0
-                v6_prefix = substr(str, 1, last_colon - 1)
-                v4_part = substr(str, last_colon + 1)
-                if (!is_ipv4(v4_part)) return 0
-                if (v6_prefix == ":") return is_ipv6_pure("::0:0")
-                if (v6_prefix ~ /:$/) return is_ipv6_pure(v6_prefix "0:0")
-                return is_ipv6_pure(v6_prefix ":0:0")
-            }
-            return is_ipv6_pure(str)
-        }
-
-        function valid_addr(str, allow_zone) {
-            return (family == "ipv6") ? is_ipv6(str, allow_zone) : is_ipv4(str)
-        }
-
-        function norm_addr(str) {
-            return (family == "ipv6") ? tolower(str) : str
-        }
-
+    awk -F'|' -v family="$family" -v cache_file="$cache_file" -v cache_ttl="$CACHE_TTL" -v now="$now_epoch" "$AWK_IP_HELPERS"'
         BEGIN {
             if (cache_ttl > 0) {
                 while ((getline line < cache_file) > 0) {
@@ -609,19 +648,17 @@ resolve_family() {
     done < "$plan_file"
 
     if [ "$has_dup" -ne 0 ]; then
-        rm -f "$tmp_map" "$tmp_cache"
-        CURRENT_TMP_MAP=""
-        CURRENT_TMP_CACHE=""
+        clear_family_tmp
         return 1
     fi
 
-    # 2. Első párhuzamos lekérdezési kör + egyszeri parse
+    # 2. Első párhuzamos lekérdezési kör és egyszeri feldolgozás
     run_parallel_queries "$family" "$plan_file" "$work_dir"
 
     retry_file="$work_dir/retry.tsv"
     parse_nslookup_batch "$family" "$plan_file" "$work_dir" "1" "$MAX_RETRY_HOSTS" > "$retry_file"
 
-    # 3. Retry kör legfeljebb MAX_RETRY_HOSTS sikertelen hostra, és csak azok újra-parse-olása
+    # 3. Újrapróba kör legfeljebb MAX_RETRY_HOSTS sikertelen hostra, és csak azok újra-feldolgozása
     if [ -s "$retry_file" ]; then
         sleep "$DNS_RETRY_DELAY"
         run_parallel_queries "$family" "$retry_file" "$work_dir"
@@ -630,88 +667,7 @@ resolve_family() {
 
     # 4. Eredmények összeállítása és csak az aktív targetek mentése a mapbe és a cache-be
     events_file="$work_dir/events.tsv"
-    awk -F'|' -v family="$family" -v old_map="$resolved_map" -v tmp_dir="$work_dir" -v out_map="$tmp_map" -v out_cache="$tmp_cache" -v write_cache="$CACHE_TTL" '
-        function is_ipv4(str,    n, oct, i) {
-            n = split(str, oct, ".")
-            if (n != 4) return 0
-            for (i = 1; i <= 4; i++) {
-                if (oct[i] !~ /^(0|[1-9][0-9]*)$/ || oct[i] + 0 > 255) return 0
-            }
-            return 1
-        }
-
-        function is_ipv6_pure(str,    idx, left, right, n, grp, i, l_cnt, r_cnt) {
-            if (str == "" || index(str, ":::") > 0) return 0
-            idx = index(str, "::")
-            if (idx > 0) {
-                left = substr(str, 1, idx - 1)
-                right = substr(str, idx + 2)
-                if (index(right, "::") > 0) return 0
-                if (left ~ /^:/ || left ~ /:$/ || right ~ /^:/ || right ~ /:$/) return 0
-
-                l_cnt = 0
-                if (left != "") {
-                    l_cnt = split(left, grp, ":")
-                    for (i = 1; i <= l_cnt; i++) {
-                        if (grp[i] !~ /^[0-9A-Fa-f][0-9A-Fa-f]?[0-9A-Fa-f]?[0-9A-Fa-f]?$/) return 0
-                    }
-                }
-
-                r_cnt = 0
-                if (right != "") {
-                    r_cnt = split(right, grp, ":")
-                    for (i = 1; i <= r_cnt; i++) {
-                        if (grp[i] !~ /^[0-9A-Fa-f][0-9A-Fa-f]?[0-9A-Fa-f]?[0-9A-Fa-f]?$/) return 0
-                    }
-                }
-
-                return (l_cnt + r_cnt <= 7) ? 1 : 0
-            }
-
-            n = split(str, grp, ":")
-            if (n != 8) return 0
-            for (i = 1; i <= 8; i++) {
-                if (grp[i] !~ /^[0-9A-Fa-f][0-9A-Fa-f]?[0-9A-Fa-f]?[0-9A-Fa-f]?$/) return 0
-            }
-            return 1
-        }
-
-        function is_ipv6(str, allow_zone,    z_idx, i, last_colon, v6_prefix, v4_part) {
-            if (allow_zone) {
-                z_idx = index(str, "%")
-                if (z_idx > 0) {
-                    if (substr(str, z_idx + 1) !~ /^[A-Za-z0-9_.-]+$/) return 0
-                    str = substr(str, 1, z_idx - 1)
-                }
-            }
-            if (index(str, ".") > 0) {
-                if (index(str, ":::") > 0) return 0
-                last_colon = 0
-                for (i = length(str); i >= 1; i--) {
-                    if (substr(str, i, 1) == ":") {
-                        last_colon = i
-                        break
-                    }
-                }
-                if (last_colon == 0) return 0
-                v6_prefix = substr(str, 1, last_colon - 1)
-                v4_part = substr(str, last_colon + 1)
-                if (!is_ipv4(v4_part)) return 0
-                if (v6_prefix == ":") return is_ipv6_pure("::0:0")
-                if (v6_prefix ~ /:$/) return is_ipv6_pure(v6_prefix "0:0")
-                return is_ipv6_pure(v6_prefix ":0:0")
-            }
-            return is_ipv6_pure(str)
-        }
-
-        function valid_addr(str, allow_zone) {
-            return (family == "ipv6") ? is_ipv6(str, allow_zone) : is_ipv4(str)
-        }
-
-        function norm_addr(str) {
-            return (family == "ipv6") ? tolower(str) : str
-        }
-
+    awk -F'|' -v family="$family" -v old_map="$resolved_map" -v tmp_dir="$work_dir" -v out_map="$tmp_map" -v out_cache="$tmp_cache" -v write_cache="$CACHE_TTL" "$AWK_IP_HELPERS"'
         function read_parsed(h_idx,    p_file, line, ips) {
             p_file = tmp_dir "/parsed." h_idx
             ips = ""
@@ -724,12 +680,19 @@ resolve_family() {
             return ips
         }
 
-        function read_sample(h_idx,    s_file, line) {
-            s_file = tmp_dir "/sample." h_idx
-            line = ""
-            getline line < s_file
-            close(s_file)
-            return line
+        function read_sample(h_idx,    r_file, line, raw_concat) {
+            r_file = tmp_dir "/raw." h_idx
+            raw_concat = ""
+            while ((getline line < r_file) > 0) {
+                if (line ~ /[^[:space:]]/) {
+                    raw_concat = (raw_concat == "") ? line : raw_concat " ; " line
+                    if (length(raw_concat) >= 240) {
+                        break
+                    }
+                }
+            }
+            close(r_file)
+            return substr(raw_concat, 1, 240)
         }
 
         BEGIN {
@@ -832,32 +795,22 @@ resolve_family() {
 
     if [ ! -s "$tmp_map" ]; then
         log_error "[$family] Resolver produced an empty map; keeping the previous map"
-        rm -f "$tmp_map" "$tmp_cache"
-        CURRENT_TMP_MAP=""
-        CURRENT_TMP_CACHE=""
+        clear_family_tmp
         return 1
     fi
 
-    if [ "$CACHE_TTL" -gt 0 ] && [ -f "$tmp_cache" ]; then
-        mv "$tmp_cache" "$cache_file" 2>/dev/null || log_warning "[$family] Could not update cache file: $cache_file"
-    fi
-    CURRENT_TMP_CACHE=""
-
-    # Ha a DNS-lekérdezések közben elindult egy mérési ciklus, megvárjuk a végét,
-    # hogy ne cseréljük le a map fájlt aktív mérés alatt.
-    if [ -s "$resolved_map" ]; then
-        if ! wait_for_pingmon "$pingmon_pid_file" "$family"; then
-            rm -f "$tmp_map"
-            CURRENT_TMP_MAP=""
-            return 1
-        fi
-    fi
-
     if [ ! -f "$resolved_map" ] || ! cmp -s "$tmp_map" "$resolved_map"; then
+        # Ha a map ténylegesen változott és közben elindult egy mérési ciklus,
+        # megvárjuk a végét, hogy ne cseréljük le a map fájlt aktív mérés alatt.
+        if [ -s "$resolved_map" ]; then
+            if ! wait_for_pingmon "$pingmon_pid_file" "$family"; then
+                clear_family_tmp
+                return 1
+            fi
+        fi
         if ! mv "$tmp_map" "$resolved_map"; then
             log_error "[$family] Could not update resolved map: $resolved_map"
-            rm -f "$tmp_map"
-            CURRENT_TMP_MAP=""
+            clear_family_tmp
             return 1
         fi
         changed="yes"
@@ -865,6 +818,13 @@ resolve_family() {
         rm -f "$tmp_map"
     fi
     CURRENT_TMP_MAP=""
+    if [ "$CACHE_TTL" -gt 0 ] && [ -f "$tmp_cache" ]; then
+        if ! mv "$tmp_cache" "$cache_file" 2>/dev/null; then
+            log_warning "[$family] Could not update cache file: $cache_file"
+            rm -f "$tmp_cache"
+        fi
+    fi
+    CURRENT_TMP_CACHE=""
 
     if [ "$fallback_count" -gt 0 ] || [ "$failed_count" -gt 0 ]; then
         log_warning "[$family] Resolver finished with issues: resolved=$resolved_count cached=$cached_count fallback=$fallback_count failed=$failed_count static=$static_count changed=$changed"
@@ -873,7 +833,7 @@ resolve_family() {
     return 0
 }
 
-acquire_lock
+acquire_lock || exit 1
 # A resolver lock megszerzése után a restart lock már biztonságosan
 # vizsgálható: a restart a resolver PID megszűnésére vár.
 if [ -d "$PPPOE_RESTART_LOCK_DIR" ]; then
