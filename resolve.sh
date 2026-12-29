@@ -58,7 +58,7 @@ function is_ipv6_pure(str,    idx, left, right, n, grp, i, l_cnt, r_cnt) {
         left = substr(str, 1, idx - 1)
         right = substr(str, idx + 2)
         if (index(right, "::") > 0) return 0
-        if (left ~ /^:/ || left ~ /:$/ || right ~ /^:/ || right ~ /:$/) return 0
+        if (left ~ /^:/ || left ~ /:$/ \vert{}\vert{} right ~ /^:/ \vert{}\vert{} right ~ /:$/) return 0
 
         l_cnt = 0
         if (left != "") {
@@ -130,7 +130,55 @@ log_warning() {
     logger -p user.warn -t "$LOG_TAG" -- "$*"
 }
 
-# Az aktuális címcsalád ideiglenes map- és cache-fájljainak törlése
+# Szinkronban tartandó: resolve.sh, measure.sh, pppoe-restart.sh
+validate_non_negative_integer() {
+    case "$2" in
+        ''|0[0-9]*|*[!0-9]*)
+            log_error "$1 must be a non-negative integer: $2"
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# Szinkronban tartandó: resolve.sh, measure.sh, pppoe-restart.sh
+validate_positive_integer() {
+    case "$2" in
+        ''|0|0[0-9]*|*[!0-9]*)
+            log_error "$1 must be a positive integer: $2"
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# Szinkronban tartandó: resolve.sh, measure.sh
+# Ellenőrzi, hogy fut-e éppen PPPoE-újraindítás.
+# Beragadt (halott PID-es) lock esetén figyelmeztet, de nem törli a másik szkript lockját.
+is_restart_lock_active() {
+    [ -d "$PPPOE_RESTART_LOCK_DIR" ] || return 1
+
+    ir_pid=""
+    if [ -r "$PPPOE_RESTART_LOCK_DIR/pid" ]; then
+        read -r ir_pid 2>/dev/null < "$PPPOE_RESTART_LOCK_DIR/pid" || true
+    fi
+
+    case "$ir_pid" in
+        ''|0|0[0-9]*|*[!0-9]*)
+            # A könyvtár épp most jöhetett létre, vagy még nincs érvényes PID:
+            # biztonsági okból aktív karbantartásnak tekintjük.
+            return 0
+            ;;
+    esac
+
+    if kill -0 "$ir_pid" 2>/dev/null; then
+        return 0
+    fi
+
+    log_warning "Stale PPPoE restart lock detected (PID=$ir_pid); ignoring lock"
+    return 1
+}
+
 clear_family_tmp() {
     [ -n "$CURRENT_TMP_MAP" ] && rm -f "$CURRENT_TMP_MAP"
     [ -n "$CURRENT_TMP_CACHE" ] && rm -f "$CURRENT_TMP_CACHE"
@@ -164,6 +212,8 @@ require_command() {
     }
 }
 
+# A logger ellenőrzése külön történik, mert a további hibák
+# syslogba írásához maga a logger parancs szükséges.
 if ! command -v logger >/dev/null 2>&1; then
     printf '%s\n' "Required command not found: logger" >&2
     exit 1
@@ -173,27 +223,14 @@ for command_name in awk cmp date mkdir mv nslookup rm sleep; do
     require_command "$command_name"
 done
 
-for num_var_name in CACHE_TTL MAX_RETRY_HOSTS DNS_RETRY_DELAY MAX_WAIT_SECONDS; do
-    eval "num_var_val=\$$num_var_name"
-    case "$num_var_val" in
-        ''|0[0-9]*|*[!0-9]*)
-            log_error "$num_var_name must be a non-negative integer"
-            exit 1
-            ;;
-    esac
-done
+validate_non_negative_integer "CACHE_TTL" "$CACHE_TTL" || exit 1
+validate_non_negative_integer "MAX_RETRY_HOSTS" "$MAX_RETRY_HOSTS" || exit 1
+validate_non_negative_integer "DNS_RETRY_DELAY" "$DNS_RETRY_DELAY" || exit 1
+validate_non_negative_integer "MAX_WAIT_SECONDS" "$MAX_WAIT_SECONDS" || exit 1
 
-for pos_var_name in MAX_PARALLEL WAIT_SECONDS; do
-    eval "pos_var_val=\$$pos_var_name"
-    case "$pos_var_val" in
-        ''|0|0[0-9]*|*[!0-9]*)
-            log_error "$pos_var_name must be a positive integer"
-            exit 1
-            ;;
-    esac
-done
+validate_positive_integer "MAX_PARALLEL" "$MAX_PARALLEL" || exit 1
+validate_positive_integer "WAIT_SECONDS" "$WAIT_SECONDS" || exit 1
 
-# Címcsalád hozzáadása ismétlődés nélkül
 add_family() {
     case " $FAMILIES_TO_RUN " in
         *" $1 "*) ;;
@@ -224,7 +261,7 @@ fi
 
 acquire_lock() {
     # Egyetlen falióra-alapú időkeret a teljes lock-szerzésre, a helyreállítással együtt.
-    lock_start=$(date +%s)
+    al_start=$(date +%s)
     while :; do
         if mkdir "$LOCK_DIR" 2>/dev/null; then
             LOCK_OWNED=1
@@ -235,9 +272,9 @@ acquire_lock() {
             return 0
         fi
 
-        lock_now=$(date +%s)
+        al_now=$(date +%s)
         if [ "$MAX_WAIT_SECONDS" -gt 0 ] &&
-           [ $((lock_now - lock_start)) -ge "$MAX_WAIT_SECONDS" ]; then
+           [ $((al_now - al_start)) -ge "$MAX_WAIT_SECONDS" ]; then
             if [ -d "${LOCK_DIR}.recover" ]; then
                 log_error "Timed out waiting for resolver lock after ${MAX_WAIT_SECONDS}s; recovery lock exists: ${LOCK_DIR}.recover (manual inspection required)"
             else
@@ -246,14 +283,14 @@ acquire_lock() {
             return 1
         fi
 
-        old_pid=""
+        al_old_pid=""
         if [ -r "$LOCK_DIR/pid" ]; then
-            read -r old_pid 2>/dev/null < "$LOCK_DIR/pid" || true
+            read -r al_old_pid 2>/dev/null < "$LOCK_DIR/pid" || true
         fi
-        case "$old_pid" in
+        case "$al_old_pid" in
             ''|0|0[0-9]*|*[!0-9]*) ;;
             *)
-                if kill -0 "$old_pid" 2>/dev/null; then
+                if kill -0 "$al_old_pid" 2>/dev/null; then
                     sleep "$WAIT_SECONDS"
                     continue
                 fi
@@ -268,14 +305,14 @@ acquire_lock() {
         RECOVERY_LOCK_OWNED=1
         # Türelmi idő egy frissen létrehozott lock-könyvtár PID-jének kiírásához.
         sleep 1
-        old_pid=""
+        al_old_pid=""
         if [ -r "$LOCK_DIR/pid" ]; then
-            read -r old_pid 2>/dev/null < "$LOCK_DIR/pid" || true
+            read -r al_old_pid 2>/dev/null < "$LOCK_DIR/pid" || true
         fi
-        case "$old_pid" in
+        case "$al_old_pid" in
             ''|0|0[0-9]*|*[!0-9]*) ;;
             *)
-                if kill -0 "$old_pid" 2>/dev/null; then
+                if kill -0 "$al_old_pid" 2>/dev/null; then
                     rmdir "${LOCK_DIR}.recover" 2>/dev/null || true
                     RECOVERY_LOCK_OWNED=0
                     continue
@@ -284,7 +321,7 @@ acquire_lock() {
         esac
         # Csak élő tulajdonos nélküli lock távolítható el.
         if [ -d "$LOCK_DIR" ]; then
-            log_warning "Removing stale resolver lock (PID=${old_pid:-unknown})"
+            log_warning "Removing stale resolver lock (PID=${al_old_pid:-unknown})"
             rm -rf "$LOCK_DIR"
         fi
         rmdir "${LOCK_DIR}.recover" 2>/dev/null || true
@@ -293,20 +330,20 @@ acquire_lock() {
 }
 
 wait_for_pingmon() {
-    pid_file=$1
-    family=$2
-    waited=0
-    logged_wait=0
+    wp_pid_file=$1
+    wp_family=$2
+    wp_waited=0
+    wp_logged_wait=0
 
-    while [ -f "$pid_file" ]; do
-        pid=""
-        if ! read -r pid 2>/dev/null < "$pid_file"; then
-            [ -e "$pid_file" ] || break
+    while [ -f "$wp_pid_file" ]; do
+        wp_pid=""
+        if ! read -r wp_pid 2>/dev/null < "$wp_pid_file"; then
+            [ -e "$wp_pid_file" ] || break
         fi
 
-        case "$pid" in
+        case "$wp_pid" in
             ''|0|0[0-9]*|*[!0-9]*)
-                log_warning "[$family] Invalid pingmon PID file; aborting wait: $pid_file"
+                log_warning "[$wp_family] Invalid pingmon PID file; aborting wait: $wp_pid_file"
                 break
                 ;;
         esac
@@ -317,64 +354,64 @@ wait_for_pingmon() {
             ''|0|0[0-9]*|*[!0-9]*)
                 ;;
             *)
-                if [ "$pid" -eq "$PPID" ]; then
+                if [ "$wp_pid" -eq "$PPID" ]; then
                     break
                 fi
                 ;;
         esac
 
-        if ! kill -0 "$pid" 2>/dev/null; then
-            log_warning "[$family] Stale pingmon lock (PID=$pid); process is no longer running"
+        if ! kill -0 "$wp_pid" 2>/dev/null; then
+            log_warning "[$wp_family] Stale pingmon lock (PID=$wp_pid); process is no longer running"
             break
         fi
 
-        if [ "$MAX_WAIT_SECONDS" -gt 0 ] && [ "$waited" -ge "$MAX_WAIT_SECONDS" ]; then
-            log_error "[$family] Timed out after ${waited}s waiting for pingmon (PID=$pid) to finish"
+        if [ "$MAX_WAIT_SECONDS" -gt 0 ] && [ "$wp_waited" -ge "$MAX_WAIT_SECONDS" ]; then
+            log_error "[$wp_family] Timed out after ${wp_waited}s waiting for pingmon (PID=$wp_pid) to finish"
             return 1
         fi
 
-        if [ "$logged_wait" -eq 0 ]; then
-            log_warning "[$family] Waiting for running pingmon process (PID=$pid) to finish"
-            logged_wait=1
+        if [ "$wp_logged_wait" -eq 0 ]; then
+            log_warning "[$wp_family] Waiting for running pingmon process (PID=$wp_pid) to finish"
+            wp_logged_wait=1
         fi
 
         sleep "$WAIT_SECONDS"
-        waited=$((waited + WAIT_SECONDS))
+        wp_waited=$((wp_waited + WAIT_SECONDS))
     done
 
     return 0
 }
 
 run_parallel_queries() {
-    family=$1
-    query_list_file=$2
-    work_dir=$3
-    job_count=0
+    rq_family=$1
+    rq_query_list_file=$2
+    rq_work_dir=$3
+    rq_job_count=0
 
-    while IFS='|' read -r rec_type h_idx h_name; do
-        [ "$rec_type" = "QUERY" ] || continue
-        if [ "$family" = "ipv6" ]; then
-            nslookup -type=AAAA "$h_name" >"$work_dir/raw.$h_idx" 2>&1 &
+    while IFS='|' read -r rq_rec_type rq_h_idx rq_h_name; do
+        [ "$rq_rec_type" = "QUERY" ] || continue
+        if [ "$rq_family" = "ipv6" ]; then
+            nslookup -type=AAAA "$rq_h_name" >"$rq_work_dir/raw.$rq_h_idx" 2>&1 &
         else
-            nslookup -type=A "$h_name" >"$work_dir/raw.$h_idx" 2>&1 &
+            nslookup -type=A "$rq_h_name" >"$rq_work_dir/raw.$rq_h_idx" 2>&1 &
         fi
-        job_count=$((job_count + 1))
-        if [ "$job_count" -ge "$MAX_PARALLEL" ]; then
+        rq_job_count=$((rq_job_count + 1))
+        if [ "$rq_job_count" -ge "$MAX_PARALLEL" ]; then
             wait
-            job_count=0
+            rq_job_count=0
         fi
-    done < "$query_list_file"
-    [ "$job_count" -gt 0 ] && wait
+    done < "$rq_query_list_file"
+    [ "$rq_job_count" -gt 0 ] && wait
 }
 
 parse_nslookup_batch() {
-    family=$1
-    query_list_file=$2
-    work_dir=$3
-    emit_retry=$4
-    retry_limit=$5
+    pn_family=$1
+    pn_query_list_file=$2
+    pn_work_dir=$3
+    pn_emit_retry=$4
+    pn_retry_limit=$5
 
-    awk -F'|' -v family="$family" -v tmp_dir="$work_dir" -v emit_retry="$emit_retry" -v retry_limit="$retry_limit" "$AWK_IP_HELPERS"'
+    awk -F'|' -v family="$pn_family" -v tmp_dir="$pn_work_dir" -v emit_retry="$pn_emit_retry" -v retry_limit="$pn_retry_limit" "$AWK_IP_HELPERS"'
         function parse_one(h_idx,    raw_file, out_file, line, answer, ip_norm, seen, found) {
             raw_file = tmp_dir "/raw." h_idx
             out_file = tmp_dir "/parsed." h_idx
@@ -412,29 +449,37 @@ parse_nslookup_batch() {
                 printf "QUERY|%s|%s\n", $2, $3
             }
         }
-    ' "$query_list_file"
+    ' "$pn_query_list_file"
 }
 
+# Szinkronban tartandó: resolve.sh, measure.sh, pppoe-restart.sh
+# Módosításkor mindhárom szkriptben azonos működést kell biztosítani.
 is_iface_active() {
-    iface=$1
-    addr_family=$2
-    [ -n "$iface" ] || return 1
+    ia_iface=$1
+    ia_family=$2
+
+    [ -n "$ia_iface" ] || return 1
+
     if command -v ifstatus >/dev/null 2>&1; then
-        status_json=$(ifstatus "$iface" 2>/dev/null) || return 1
+        ia_status_json=$(ifstatus "$ia_iface" 2>/dev/null) || return 1
     elif command -v ubus >/dev/null 2>&1; then
-        status_json=$(ubus call "network.interface.$iface" status 2>/dev/null) || return 1
+        ia_status_json=$(ubus call "network.interface.$ia_iface" status 2>/dev/null) || return 1
     else
         return 1
     fi
-    [ -n "$status_json" ] || return 1
-    printf '%s\n' "$status_json" | awk -v fam="$addr_family" '
+
+    [ -n "$ia_status_json" ] || return 1
+
+    printf '%s\n' "$ia_status_json" | awk -v fam="$ia_family" '
         { s = s "\n" $0 }
         END {
             if (s !~ /"up"[[:space:]]*:[[:space:]]*true/) exit 1
-            if (fam == "ipv4")
+            if (fam == "ipv4") {
                 exit (s ~ /"ipv4-address"[[:space:]]*:[[:space:]]*\[[^]]*"address"[[:space:]]*:/) ? 0 : 1
-            if (fam == "ipv6")
+            }
+            if (fam == "ipv6") {
                 exit (s ~ /"ipv6-(address|prefix)"[[:space:]]*:[[:space:]]*\[[^]]*"address"[[:space:]]*:/) ? 0 : 1
+            }
             exit 1
         }
     '
@@ -497,82 +542,82 @@ dns_probe() (
 )
 
 resolve_family() {
-    family=$1
+    rf_family=$1
 
-    if [ "$family" = "ipv6" ]; then
-        targets_file="$TARGETS_FILE_IPV6"
-        resolved_map="$RESOLVED_MAP_IPV6"
-        cache_file="$CACHE_FILE_IPV6"
-        pingmon_pid_file="$PINGMON_PID_FILE_IPV6"
-        wan_iface="$WAN6_INTERFACE"
+    if [ "$rf_family" = "ipv6" ]; then
+        rf_targets_file="$TARGETS_FILE_IPV6"
+        rf_resolved_map="$RESOLVED_MAP_IPV6"
+        rf_cache_file="$CACHE_FILE_IPV6"
+        rf_pingmon_pid_file="$PINGMON_PID_FILE_IPV6"
+        rf_wan_iface="$WAN6_INTERFACE"
     else
-        targets_file="$TARGETS_FILE_IPV4"
-        resolved_map="$RESOLVED_MAP_IPV4"
-        cache_file="$CACHE_FILE_IPV4"
-        pingmon_pid_file="$PINGMON_PID_FILE_IPV4"
-        wan_iface="$WAN_INTERFACE"
+        rf_targets_file="$TARGETS_FILE_IPV4"
+        rf_resolved_map="$RESOLVED_MAP_IPV4"
+        rf_cache_file="$CACHE_FILE_IPV4"
+        rf_pingmon_pid_file="$PINGMON_PID_FILE_IPV4"
+        rf_wan_iface="$WAN_INTERFACE"
     fi
 
-    if ! is_iface_active "$wan_iface" "$family"; then
-        log_warning "[$family] WAN not ready; skipping resolver"
+    if ! is_iface_active "$rf_wan_iface" "$rf_family"; then
+        log_warning "[$rf_family] WAN not ready; skipping resolver"
         return 0
     fi
     # DNS-próba csak hiányzó vagy üres map esetén fut.
-    if [ ! -s "$resolved_map" ]; then
-        if ! dns_probe "$family"; then
-            log_warning "[$family] ISP DNS probe failed; leaving map unchanged"
+    if [ ! -s "$rf_resolved_map" ]; then
+        if ! dns_probe "$rf_family"; then
+            log_warning "[$rf_family] ISP DNS probe failed; leaving map unchanged"
             return 0
         fi
     fi
 
-    work_dir="$TMP_DIR/$family"
-    tmp_map="${resolved_map}.tmp.$$"
-    tmp_cache="${cache_file}.tmp.$$"
+    rf_work_dir="$TMP_DIR/$rf_family"
+    rf_tmp_map="${rf_resolved_map}.tmp.$$"
+    rf_tmp_cache="${rf_cache_file}.tmp.$$"
 
-    CURRENT_TMP_MAP="$tmp_map"
-    CURRENT_TMP_CACHE="$tmp_cache"
+    CURRENT_TMP_MAP="$rf_tmp_map"
+    CURRENT_TMP_CACHE="$rf_tmp_cache"
 
-    resolved_count=0
-    cached_count=0
-    fallback_count=0
-    failed_count=0
-    static_count=0
-    changed="no"
+    rf_resolved_count=0
+    rf_cached_count=0
+    rf_fallback_count=0
+    rf_failed_count=0
+    rf_static_count=0
+    rf_changed="no"
 
-    if [ -s "$resolved_map" ]; then
-        if ! wait_for_pingmon "$pingmon_pid_file" "$family"; then
+    if [ -s "$rf_resolved_map" ]; then
+        if ! wait_for_pingmon "$rf_pingmon_pid_file" "$rf_family"; then
             clear_family_tmp
             return 1
         fi
     fi
 
-    if [ ! -r "$targets_file" ]; then
-        log_error "[$family] Targets file is missing or unreadable: $targets_file"
+    if [ ! -r "$rf_targets_file" ]; then
+        log_error "[$rf_family] Targets file is missing or unreadable: $rf_targets_file"
         clear_family_tmp
         return 1
     fi
 
-    if ! mkdir -p "$work_dir"; then
-        log_error "[$family] Could not create temporary directory: $work_dir"
+    if ! mkdir -p "$rf_work_dir"; then
+        log_error "[$rf_family] Could not create temporary directory: $rf_work_dir"
         clear_family_tmp
         return 1
     fi
 
-    if ! : > "$tmp_map"; then
-        log_error "[$family] Could not create temporary map file: $tmp_map"
+    if ! : > "$rf_tmp_map"; then
+        log_error "[$rf_family] Could not create temporary map file: $rf_tmp_map"
         clear_family_tmp
         return 1
     fi
 
     if [ "$CACHE_TTL" -gt 0 ]; then
-        : > "$tmp_cache" || log_warning "[$family] Could not initialize temporary cache file: $tmp_cache"
+        : > "$rf_tmp_cache" || log_warning "[$rf_family] Could not initialize temporary cache file: $rf_tmp_cache"
     fi
 
-    now_epoch=$(date +%s)
+    rf_now_epoch=$(date +%s)
 
     # 1. Konfiguráció validálása, duplikációk szűrése és élő cache-bejegyzések leválogatása
-    plan_file="$work_dir/plan.tsv"
-    awk -F'|' -v family="$family" -v cache_file="$cache_file" -v cache_ttl="$CACHE_TTL" -v now="$now_epoch" "$AWK_IP_HELPERS"'
+    rf_plan_file="$rf_work_dir/plan.tsv"
+    awk -F'|' -v family="$rf_family" -v cache_file="$rf_cache_file" -v cache_ttl="$CACHE_TTL" -v now="$rf_now_epoch" "$AWK_IP_HELPERS"'
         BEGIN {
             if (cache_ttl > 0) {
                 while ((getline line < cache_file) > 0) {
@@ -631,43 +676,43 @@ resolve_family() {
                 printf "ERR_DUP|%s\n", dups
             }
         }
-    ' "$targets_file" > "$plan_file"
+    ' "$rf_targets_file" > "$rf_plan_file"
 
-    has_dup=0
-    while IFS='|' read -r rec_type f1 f2; do
-        case "$rec_type" in
+    rf_has_dup=0
+    while IFS='|' read -r rf_rec_type rf_f1 rf_f2; do
+        case "$rf_rec_type" in
             ERR_DUP)
-                log_error "[$family] Duplicate group|id entries in $targets_file: $f1"
-                has_dup=1
+                log_error "[$rf_family] Duplicate group|id entries in $rf_targets_file: $rf_f1"
+                rf_has_dup=1
                 ;;
             WARN_LINE)
-                log_warning "[$family] $f1"
-                failed_count=$((failed_count + 1))
+                log_warning "[$rf_family] $rf_f1"
+                rf_failed_count=$((rf_failed_count + 1))
                 ;;
         esac
-    done < "$plan_file"
+    done < "$rf_plan_file"
 
-    if [ "$has_dup" -ne 0 ]; then
+    if [ "$rf_has_dup" -ne 0 ]; then
         clear_family_tmp
         return 1
     fi
 
     # 2. Első párhuzamos lekérdezési kör és egyszeri feldolgozás
-    run_parallel_queries "$family" "$plan_file" "$work_dir"
+    run_parallel_queries "$rf_family" "$rf_plan_file" "$rf_work_dir"
 
-    retry_file="$work_dir/retry.tsv"
-    parse_nslookup_batch "$family" "$plan_file" "$work_dir" "1" "$MAX_RETRY_HOSTS" > "$retry_file"
+    rf_retry_file="$rf_work_dir/retry.tsv"
+    parse_nslookup_batch "$rf_family" "$rf_plan_file" "$rf_work_dir" "1" "$MAX_RETRY_HOSTS" > "$rf_retry_file"
 
     # 3. Újrapróba kör legfeljebb MAX_RETRY_HOSTS sikertelen hostra, és csak azok újra-feldolgozása
-    if [ -s "$retry_file" ]; then
+    if [ -s "$rf_retry_file" ]; then
         sleep "$DNS_RETRY_DELAY"
-        run_parallel_queries "$family" "$retry_file" "$work_dir"
-        parse_nslookup_batch "$family" "$retry_file" "$work_dir" "0" "0" >/dev/null
+        run_parallel_queries "$rf_family" "$rf_retry_file" "$rf_work_dir"
+        parse_nslookup_batch "$rf_family" "$rf_retry_file" "$rf_work_dir" "0" "0" >/dev/null
     fi
 
     # 4. Eredmények összeállítása és csak az aktív targetek mentése a mapbe és a cache-be
-    events_file="$work_dir/events.tsv"
-    awk -F'|' -v family="$family" -v old_map="$resolved_map" -v tmp_dir="$work_dir" -v out_map="$tmp_map" -v out_cache="$tmp_cache" -v write_cache="$CACHE_TTL" "$AWK_IP_HELPERS"'
+    rf_events_file="$rf_work_dir/events.tsv"
+    awk -F'|' -v family="$rf_family" -v old_map="$rf_resolved_map" -v tmp_dir="$rf_work_dir" -v out_map="$rf_tmp_map" -v out_cache="$rf_tmp_cache" -v write_cache="$CACHE_TTL" "$AWK_IP_HELPERS"'
         function read_parsed(h_idx,    p_file, line, ips) {
             p_file = tmp_dir "/parsed." h_idx
             ips = ""
@@ -770,64 +815,64 @@ resolve_family() {
             if (write_cache > 0) close(out_cache)
             printf "STATS|%d|%d|%d|%d|%d\n", resolved_cnt + 0, cached_cnt + 0, fallback_cnt + 0, failed_cnt + 0, static_cnt + 0
         }
-    ' "$plan_file" > "$events_file"
+    ' "$rf_plan_file" > "$rf_events_file"
 
-    while IFS='|' read -r ev_type a1 a2 a3 a4 a5; do
-        case "$ev_type" in
+    while IFS='|' read -r rf_ev_type rf_a1 rf_a2 rf_a3 rf_a4 rf_a5; do
+        case "$rf_ev_type" in
             SAMPLE)
-                log_warning "[$family] Sample nslookup output on failure ($a1): $a2"
+                log_warning "[$rf_family] Sample nslookup output on failure ($rf_a1): $rf_a2"
                 ;;
             FALLBACK)
-                log_warning "[$family] DNS lookup failed; keeping previous IP: $a1:$a2:$a3 -> $a4"
+                log_warning "[$rf_family] DNS lookup failed; keeping previous IP: $rf_a1:$rf_a2:$rf_a3 -> $rf_a4"
                 ;;
             FAIL)
-                log_error "[$family] Could not resolve target and no valid fallback exists: $a1:$a2:$a3"
+                log_error "[$rf_family] Could not resolve target and no valid fallback exists: $rf_a1:$rf_a2:$rf_a3"
                 ;;
             STATS)
-                resolved_count=$a1
-                cached_count=$a2
-                fallback_count=$a3
-                failed_count=$((failed_count + a4))
-                static_count=$a5
+                rf_resolved_count=$rf_a1
+                rf_cached_count=$rf_a2
+                rf_fallback_count=$rf_a3
+                rf_failed_count=$((rf_failed_count + rf_a4))
+                rf_static_count=$rf_a5
                 ;;
         esac
-    done < "$events_file"
+    done < "$rf_events_file"
 
-    if [ ! -s "$tmp_map" ]; then
-        log_error "[$family] Resolver produced an empty map; keeping the previous map"
+    if [ ! -s "$rf_tmp_map" ]; then
+        log_error "[$rf_family] Resolver produced an empty map; keeping the previous map"
         clear_family_tmp
         return 1
     fi
 
-    if [ ! -f "$resolved_map" ] || ! cmp -s "$tmp_map" "$resolved_map"; then
+    if [ ! -f "$rf_resolved_map" ] || ! cmp -s "$rf_tmp_map" "$rf_resolved_map"; then
         # Ha a map ténylegesen változott és közben elindult egy mérési ciklus,
         # megvárjuk a végét, hogy ne cseréljük le a map fájlt aktív mérés alatt.
-        if [ -s "$resolved_map" ]; then
-            if ! wait_for_pingmon "$pingmon_pid_file" "$family"; then
+        if [ -s "$rf_resolved_map" ]; then
+            if ! wait_for_pingmon "$rf_pingmon_pid_file" "$rf_family"; then
                 clear_family_tmp
                 return 1
             fi
         fi
-        if ! mv "$tmp_map" "$resolved_map"; then
-            log_error "[$family] Could not update resolved map: $resolved_map"
+        if ! mv "$rf_tmp_map" "$rf_resolved_map"; then
+            log_error "[$rf_family] Could not update resolved map: $rf_resolved_map"
             clear_family_tmp
             return 1
         fi
-        changed="yes"
+        rf_changed="yes"
     else
-        rm -f "$tmp_map"
+        rm -f "$rf_tmp_map"
     fi
     CURRENT_TMP_MAP=""
-    if [ "$CACHE_TTL" -gt 0 ] && [ -f "$tmp_cache" ]; then
-        if ! mv "$tmp_cache" "$cache_file" 2>/dev/null; then
-            log_warning "[$family] Could not update cache file: $cache_file"
-            rm -f "$tmp_cache"
+    if [ "$CACHE_TTL" -gt 0 ] && [ -f "$rf_tmp_cache" ]; then
+        if ! mv "$rf_tmp_cache" "$rf_cache_file" 2>/dev/null; then
+            log_warning "[$rf_family] Could not update cache file: $rf_cache_file"
+            rm -f "$rf_tmp_cache"
         fi
     fi
     CURRENT_TMP_CACHE=""
 
-    if [ "$fallback_count" -gt 0 ] || [ "$failed_count" -gt 0 ]; then
-        log_warning "[$family] Resolver finished with issues: resolved=$resolved_count cached=$cached_count fallback=$fallback_count failed=$failed_count static=$static_count changed=$changed"
+    if [ "$rf_fallback_count" -gt 0 ] || [ "$rf_failed_count" -gt 0 ]; then
+        log_warning "[$rf_family] Resolver finished with issues: resolved=$rf_resolved_count cached=$rf_cached_count fallback=$rf_fallback_count failed=$rf_failed_count static=$rf_static_count changed=$rf_changed"
     fi
 
     return 0
@@ -836,7 +881,7 @@ resolve_family() {
 acquire_lock || exit 1
 # A resolver lock megszerzése után a restart lock már biztonságosan
 # vizsgálható: a restart a resolver PID megszűnésére vár.
-if [ -d "$PPPOE_RESTART_LOCK_DIR" ]; then
+if is_restart_lock_active; then
     exit 0
 fi
 

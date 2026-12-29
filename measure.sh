@@ -47,15 +47,37 @@ log_warning() {
 }
 
 log_family_error() {
-    tag=$1
+    lf_tag=$1
     shift
-    logger -p user.err -t "$tag" -- "$*"
+    logger -p user.err -t "$lf_tag" -- "$*"
 }
 
 log_family_warning() {
-    tag=$1
+    lf_tag=$1
     shift
-    logger -p user.warn -t "$tag" -- "$*"
+    logger -p user.warn -t "$lf_tag" -- "$*"
+}
+
+# Szinkronban tartandó: resolve.sh, measure.sh, pppoe-restart.sh
+validate_non_negative_integer() {
+    case "$2" in
+        ''|0[0-9]*|*[!0-9]*)
+            log_error "$1 must be a non-negative integer: $2"
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# Szinkronban tartandó: resolve.sh, measure.sh, pppoe-restart.sh
+validate_positive_integer() {
+    case "$2" in
+        ''|0|0[0-9]*|*[!0-9]*)
+            log_error "$1 must be a positive integer: $2"
+            return 1
+            ;;
+    esac
+    return 0
 }
 
 cleanup() {
@@ -95,22 +117,10 @@ for command_name in awk cut sort tail head curl fping wc mv cat cp date mkdir rm
     require_command "$command_name"
 done
 
-for pos_var in MAX_LINES BATCH_LINES WAN_WAIT_SECONDS; do
-    eval "val=\$$pos_var"
-    case "$val" in
-        ''|0|*[!0-9]*)
-            log_error "$pos_var must be a positive integer"
-            exit 1
-            ;;
-    esac
-done
-
-case "$WAN_MAX_WAIT_SECONDS" in
-    ''|*[!0-9]*)
-        log_error "WAN_MAX_WAIT_SECONDS must be a non-negative integer"
-        exit 1
-        ;;
-esac
+validate_positive_integer "MAX_LINES" "$MAX_LINES" || exit 1
+validate_positive_integer "BATCH_LINES" "$BATCH_LINES" || exit 1
+validate_positive_integer "WAN_WAIT_SECONDS" "$WAN_WAIT_SECONDS" || exit 1
+validate_non_negative_integer "WAN_MAX_WAIT_SECONDS" "$WAN_MAX_WAIT_SECONDS" || exit 1
 
 # OpenWrt-kompatibilis, atomi mkdir-alapú lock.
 # A lock a /tmp alatt van, ezért rebootkor az esetleges elárvult lock is eltűnik.
@@ -133,23 +143,25 @@ if ! mkdir -p "$TMP_DIR"; then
     exit 1
 fi
 
+# Szinkronban tartandó: resolve.sh, measure.sh, pppoe-restart.sh
+# Módosításkor mindhárom szkriptben azonos működést kell biztosítani.
 is_iface_active() {
-    iface=$1
-    family=$2
+    ia_iface=$1
+    ia_family=$2
 
-    [ -z "$iface" ] && return 0
+    [ -n "$ia_iface" ] || return 1
 
     if command -v ifstatus >/dev/null 2>&1; then
-        status_json=$(ifstatus "$iface" 2>/dev/null) || return 1
+        ia_status_json=$(ifstatus "$ia_iface" 2>/dev/null) || return 1
     elif command -v ubus >/dev/null 2>&1; then
-        status_json=$(ubus call "network.interface.$iface" status 2>/dev/null) || return 1
+        ia_status_json=$(ubus call "network.interface.$ia_iface" status 2>/dev/null) || return 1
     else
-        return 0
+        return 1
     fi
 
-    [ -n "$status_json" ] || return 1
+    [ -n "$ia_status_json" ] || return 1
 
-    printf '%s\n' "$status_json" | awk -v fam="$family" '
+    printf '%s\n' "$ia_status_json" | awk -v fam="$ia_family" '
         { s = s "\n" $0 }
         END {
             if (s !~ /"up"[[:space:]]*:[[:space:]]*true/) exit 1
@@ -159,14 +171,41 @@ is_iface_active() {
             if (fam == "ipv6") {
                 exit (s ~ /"ipv6-(address|prefix)"[[:space:]]*:[[:space:]]*\[[^]]*"address"[[:space:]]*:/) ? 0 : 1
             }
-            exit 0
+            exit 1
         }
     '
 }
 
+# Szinkronban tartandó: resolve.sh, measure.sh
+# Ellenőrzi, hogy fut-e éppen PPPoE-újraindítás.
+# Beragadt (halott PID-es) lock esetén figyelmeztet, de nem törli a másik szkript lockját.
+is_restart_lock_active() {
+    [ -d "$PPPOE_RESTART_LOCK_DIR" ] || return 1
+
+    ir_pid=""
+    if [ -r "$PPPOE_RESTART_LOCK_DIR/pid" ]; then
+        read -r ir_pid 2>/dev/null < "$PPPOE_RESTART_LOCK_DIR/pid" || true
+    fi
+
+    case "$ir_pid" in
+        ''|0|0[0-9]*|*[!0-9]*)
+            # A könyvtár épp most jöhetett létre, vagy még nincs érvényes PID:
+            # biztonsági okból aktív karbantartásnak tekintjük.
+            return 0
+            ;;
+    esac
+
+    if kill -0 "$ir_pid" 2>/dev/null; then
+        return 0
+    fi
+
+    log_warning "Stale PPPoE restart lock detected (PID=$ir_pid); ignoring lock"
+    return 1
+}
+
 # A mérési lock már a restart-lock vizsgálata előtt a miénk.
 # A restart a mérési lock megszűnésére vár, ezért nincs check-then-act rés.
-if [ -d "$PPPOE_RESTART_LOCK_DIR" ]; then
+if is_restart_lock_active; then
     # Karbantartás alatt nem keletkezik mesterséges packet loss.
     exit 0
 fi
@@ -187,14 +226,14 @@ done
 # vagy ha csak az egyik .map fájl esett ki), a főfolyamatban pótoljuk csak
 # a hiányzó protokollt (így a resolver $PPID-ja megegyezik a lock PID-del).
 NEED_RESOLVE_ARGS=""
-[ ! -s "$RESOLVED_MAP_IPV4" ] && NEED_RESOLVE_ARGS="$NEED_RESOLVE_ARGS ipv4"
-[ ! -s "$RESOLVED_MAP_IPV6" ] && NEED_RESOLVE_ARGS="$NEED_RESOLVE_ARGS ipv6"
+[ ! -s "$RESOLVED_MAP_IPV4" ] && NEED_RESOLVE_ARGS="ipv4"
+[ ! -s "$RESOLVED_MAP_IPV6" ] && NEED_RESOLVE_ARGS="${NEED_RESOLVE_ARGS:+$NEED_RESOLVE_ARGS }ipv6"
 
 if [ -n "$NEED_RESOLVE_ARGS" ]; then
     if [ -x "$RESOLVER_SCRIPT" ]; then
         # shellcheck disable=SC2086
         if ! "$RESOLVER_SCRIPT" $NEED_RESOLVE_ARGS; then
-            log_warning "Initial resolver run returned non-zero status ($NEED_RESOLVE_ARGS):$RESOLVER_SCRIPT"
+            log_warning "Initial resolver run returned non-zero status ($NEED_RESOLVE_ARGS): $RESOLVER_SCRIPT"
         fi
     else
         log_warning "Resolver script is missing or not executable: $RESOLVER_SCRIPT"

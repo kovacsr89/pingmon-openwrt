@@ -26,8 +26,8 @@ Canonical target definitions are maintained in the [pingmon-backend](https://git
 
 - **Dual-Stack Parallel Probing (`measure.sh`):** Runs IPv4 (`fping -4`) and IPv6 (`fping -6`) probes concurrently, with 12 samples per target per two-minute cycle.
 - **Resilient Rolling Buffer:** Stores up to 8,640 timestamped sample rows per protocol (24 hours at 10-second resolution) in `/tmp`. Tracks the last successfully delivered timestamp and sends pending data in batches of up to 60 rows after temporary WireGuard or VPS interruptions. The `/tmp` buffer is temporary and does not survive router reboots; this avoids unnecessary flash writes.
-- **Parallel IP-Sticky DNS Resolver (`resolve.sh`):** Verifies WAN readiness (`ifstatus`/`ubus`) before querying, runs a short parallel DNS probe when the map file is missing or empty (leaving the map unchanged and exiting `0` if skipped), uses up to 32 concurrent `nslookup` workers (`-type=A`/`-type=AAAA`), retains a previously selected address when still present among multiple answers, and falls back to a prior address if resolution fails. It only waits for an active measurement cycle before swapping the map if the generated map actually changed.
-- **Coordinated PPPoE Maintenance (`pppoe-restart.sh`):** Optional scheduled reconnection using atomic `mkdir` locks to coordinate with measurements and DNS updates, with bounded waiting.
+- **Parallel IP-Sticky DNS Resolver (`resolve.sh`):** Verifies WAN readiness (`ifstatus`/`ubus`) before querying, runs a short parallel DNS probe when the map file is missing or empty (leaving the map unchanged and exiting `0` if skipped), uses up to 32 concurrent `nslookup` workers (`-type=A`/`-type=AAAA`), retains a previously selected address when still present among multiple answers, and falls back to a prior address if resolution fails. It coordinates with active measurements before processing an existing non-empty map and, if the generated map has actually changed, again before replacing it.
+- **Coordinated PPPoE Maintenance (`pppoe-restart.sh`):** Optional scheduled reconnection using atomic `mkdir` locks to coordinate with measurements and DNS updates, with bounded waiting (aborts rather than disconnecting on timeout). See [LOCKING.md](LOCKING.md) for details.
 - **BusyBox-Compatible Shell:** Uses POSIX-style shell constructs suitable for OpenWrt BusyBox `ash`, plus standard OpenWrt utilities and the packages listed below.
 
 ---
@@ -55,6 +55,7 @@ Canonical target definitions are maintained in the [pingmon-backend](https://git
 ```text
 ├── .gitignore
 ├── LICENSE                       # MIT License
+├── LOCKING.md                    # Locking, coordination, and recovery details
 ├── measure.sh                    # fping runner, buffer, and HTTP uploader
 ├── pppoe-restart.sh              # Optional scheduled PPPoE reconnect helper
 ├── README.md
@@ -189,7 +190,9 @@ The scripts expose environment-variable overrides for their deployment-specific 
 
 > **Note:** `DNS_PROBE_EXPECTED_*` and `DNS_SERVER_*` use `${VAR-default}` semantics, so explicitly setting them to an empty string does **not** restore their default values. If `DNS_PROBE_EXPECTED_*` is empty, or if both DNS servers for a family are empty, the initial probe fails and leaves the map unchanged. `DNS_PROBE_HOST` uses `${VAR:-default}`, so an empty value falls back to `k.root-servers.net`. The default probe DNS servers are ISP-specific (Magyar Telekom); override them for other networks.
 
-> **Locking Note:** Without external `flock`, `resolve.sh` uses `mkdir`-based locks with a wall-clock `date +%s` acquisition budget. Two minor theoretical trade-offs apply: an NTP clock jump during lock wait can shorten or extend the timeout, and stale-lock removal has a narrow race window if a process releases the lock between the second PID check and cleanup. If a process terminates abruptly (e.g., `SIGKILL`) while holding `${LOCK_DIR}.recover`, later runs log a timeout referencing that directory for manual inspection.
+> **Note:** Interface checks (`ifstatus`/`ubus`) are fail-closed across all three scripts: an empty `WAN_INTERFACE` or `WAN6_INTERFACE`, or missing status utilities, disables that address family rather than proceeding blindly. Numeric overrides reject leading zeros (e.g., `01`), and `MAX_WAIT_SECONDS=0` disables the wait timeout in `resolve.sh` and `pppoe-restart.sh`.
+
+> **Locking Note:** Without external `flock`, the scripts coordinate via `mkdir`-based locks under `/tmp`. Both `measure.sh` and `resolve.sh` check the PID inside `pppoe_restart.lock.d` — ignoring a dead PID with a warning (without deleting the directory) while treating a missing or invalid PID conservatively as active. In `resolve.sh`, `acquire_lock()` uses a wall-clock `date +%s` budget, so an NTP clock jump can shorten or extend the timeout, and stale-lock removal has a narrow race window if another `resolve.sh` acquires and populates the lock between the second PID check and `rm -rf`. If a process receives `SIGKILL` while holding `${LOCK_DIR}.recover`, later runs log a timeout referencing that directory for manual inspection. See [LOCKING.md](LOCKING.md) for the full lock protocol and recovery steps.
 
 ---
 

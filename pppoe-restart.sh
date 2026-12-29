@@ -18,16 +18,34 @@ RECONNECT_TIMEOUT="${RECONNECT_TIMEOUT:-60}"
 
 LOCK_ACQUIRED=0
 
-log_info() {
-    logger -p daemon.info -t "$LOG_TAG" -- "$*"
-}
-
 log_warning() {
-    logger -p daemon.warning -t "$LOG_TAG" -- "$*"
+    logger -p user.warn -t "$LOG_TAG" -- "$*"
 }
 
 log_error() {
-    logger -p daemon.err -t "$LOG_TAG" -- "$*"
+    logger -p user.err -t "$LOG_TAG" -- "$*"
+}
+
+# Szinkronban tartandó: resolve.sh, measure.sh, pppoe-restart.sh
+validate_non_negative_integer() {
+    case "$2" in
+        ''|0[0-9]*|*[!0-9]*)
+            log_error "$1 must be a non-negative integer: $2"
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# Szinkronban tartandó: resolve.sh, measure.sh, pppoe-restart.sh
+validate_positive_integer() {
+    case "$2" in
+        ''|0|0[0-9]*|*[!0-9]*)
+            log_error "$1 must be a positive integer: $2"
+            return 1
+            ;;
+    esac
+    return 0
 }
 
 cleanup() {
@@ -52,71 +70,76 @@ require_command() {
     }
 }
 
+# A logger ellenőrzése külön történik, mert a további hibák
+# syslogba írásához maga a logger parancs szükséges.
 if ! command -v logger >/dev/null 2>&1; then
     printf '%s\n' "Required command not found: logger" >&2
     exit 1
 fi
 
-for command_name in awk cat ifdown ifup mkdir rm rmdir sleep; do
+for command_name in awk ifdown ifup mkdir rm rmdir sleep; do
     require_command "$command_name"
 done
 
-for num_var in WAIT_SECONDS MAX_WAIT_SECONDS RECONNECT_POLL_SECONDS RECONNECT_TIMEOUT; do
-    eval "val=\$$num_var"
-    case "$val" in
-        ''|0|*[!0-9]*)
-            log_error "$num_var must be a positive integer: $val"
-            exit 1
-            ;;
-    esac
-done
+validate_positive_integer "WAIT_SECONDS" "$WAIT_SECONDS" || exit 1
+validate_positive_integer "RECONNECT_POLL_SECONDS" "$RECONNECT_POLL_SECONDS" || exit 1
+validate_positive_integer "RECONNECT_TIMEOUT" "$RECONNECT_TIMEOUT" || exit 1
+validate_non_negative_integer "MAX_WAIT_SECONDS" "$MAX_WAIT_SECONDS" || exit 1
 
 wait_for_pid_file() {
-    pid_file=$1
-    proc_name=$2
-    elapsed=0
+    wf_pid_file=$1
+    wf_proc_name=$2
+    wf_elapsed=0
 
-    while [ -f "$pid_file" ]; do
-        if [ "$elapsed" -ge "$MAX_WAIT_SECONDS" ]; then
-            log_warning "Timeout (${MAX_WAIT_SECONDS}s) waiting for $proc_name to finish; aborting wait"
-            break
+    while [ -f "$wf_pid_file" ]; do
+        wf_pid=""
+        if ! read -r wf_pid 2>/dev/null < "$wf_pid_file"; then
+            [ -e "$wf_pid_file" ] || break
         fi
 
-        pid=$(cat "$pid_file" 2>/dev/null)
-        case "$pid" in
-            ''|0|*[!0-9]*)
-                log_warning "Invalid $proc_name PID file; aborting wait"
+        case "$wf_pid" in
+            ''|0|0[0-9]*|*[!0-9]*)
+                log_warning "Invalid $wf_proc_name PID file; aborting wait: $wf_pid_file"
                 break
                 ;;
         esac
 
-        if ! kill -0 "$pid" 2>/dev/null; then
-            log_warning "Stale $proc_name lock (PID=$pid); process is no longer running"
+        if ! kill -0 "$wf_pid" 2>/dev/null; then
+            log_warning "Stale $wf_proc_name lock (PID=$wf_pid); process is no longer running"
             break
         fi
 
+        if [ "$MAX_WAIT_SECONDS" -gt 0 ] && [ "$wf_elapsed" -ge "$MAX_WAIT_SECONDS" ]; then
+            log_error "Timed out after ${wf_elapsed}s waiting for $wf_proc_name (PID=$wf_pid) to finish; aborting restart"
+            return 1
+        fi
+
         sleep "$WAIT_SECONDS"
-        elapsed=$((elapsed + WAIT_SECONDS))
+        wf_elapsed=$((wf_elapsed + WAIT_SECONDS))
     done
+
+    return 0
 }
 
+# Szinkronban tartandó: resolve.sh, measure.sh, pppoe-restart.sh
+# Módosításkor mindhárom szkriptben azonos működést kell biztosítani.
 is_iface_active() {
-    iface=$1
-    family=$2
+    ia_iface=$1
+    ia_family=$2
 
-    [ -z "$iface" ] && return 0
+    [ -n "$ia_iface" ] || return 1
 
     if command -v ifstatus >/dev/null 2>&1; then
-        status_json=$(ifstatus "$iface" 2>/dev/null) || return 1
+        ia_status_json=$(ifstatus "$ia_iface" 2>/dev/null) || return 1
     elif command -v ubus >/dev/null 2>&1; then
-        status_json=$(ubus call "network.interface.$iface" status 2>/dev/null) || return 1
+        ia_status_json=$(ubus call "network.interface.$ia_iface" status 2>/dev/null) || return 1
     else
-        return 0
+        return 1
     fi
 
-    [ -n "$status_json" ] || return 1
+    [ -n "$ia_status_json" ] || return 1
 
-    printf '%s\n' "$status_json" | awk -v fam="$family" '
+    printf '%s\n' "$ia_status_json" | awk -v fam="$ia_family" '
         { s = s "\n" $0 }
         END {
             if (s !~ /"up"[[:space:]]*:[[:space:]]*true/) exit 1
@@ -126,11 +149,13 @@ is_iface_active() {
             if (fam == "ipv6") {
                 exit (s ~ /"ipv6-(address|prefix)"[[:space:]]*:[[:space:]]*\[[^]]*"address"[[:space:]]*:/) ? 0 : 1
             }
-            exit 0
+            exit 1
         }
     '
 }
 
+# A restart lock létrehozása és a PID kiírása megelőzi a többi szkript ellenőrzését,
+# így a measure.sh és a resolve.sh már biztonságosan koordinálható vele.
 if ! mkdir "$RESTART_LOCK_DIR" 2>/dev/null; then
     log_warning "Another pppoe-restart instance is already running; skipping"
     exit 0
@@ -142,8 +167,8 @@ if ! printf '%s\n' "$$" > "$RESTART_LOCK_DIR/pid"; then
     exit 1
 fi
 
-wait_for_pid_file "$PINGMON_PID_FILE" "pingmon"
-wait_for_pid_file "$RESOLVE_PID_FILE" "pingmon-resolve"
+wait_for_pid_file "$PINGMON_PID_FILE" "pingmon" || exit 1
+wait_for_pid_file "$RESOLVE_PID_FILE" "pingmon-resolve" || exit 1
 
 if ! ifdown "$WAN_INTERFACE"; then
     log_error "Failed to bring down PPPoE interface: $WAN_INTERFACE"
@@ -170,7 +195,7 @@ while [ "$elapsed" -lt "$RECONNECT_TIMEOUT" ]; do
 done
 
 if [ "$reconnected" -eq 1 ]; then
-    : # Normal reconnect: no syslog noise
+    : # Normál újracsatlakozás esetén nincs syslog-bejegyzés
 else
     wan4_state="down"
     wan6_state="down"
