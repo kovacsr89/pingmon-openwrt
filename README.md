@@ -141,7 +141,7 @@ The addresses above reflect the Pingmon deployment topology. Adjust the ingest U
    cp measure.sh resolve.sh pppoe-restart.sh /etc/pingmon/
    # Copy targets_ipv4.conf and targets_ipv6.conf from pingmon-backend/config/
    # into /etc/pingmon/ before running the resolver.
-   chmod 700 /etc/pingmon/measure.sh /etc/pingmon/resolve.sh /etc/pingmon/pppoe-restart.sh
+   chmod 755 /etc/pingmon/measure.sh /etc/pingmon/resolve.sh /etc/pingmon/pppoe-restart.sh
    ```
 
 2. **Verify DNS resolution manually:**
