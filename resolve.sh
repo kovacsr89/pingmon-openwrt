@@ -58,7 +58,7 @@ function is_ipv6_pure(str,    idx, left, right, n, grp, i, l_cnt, r_cnt) {
         left = substr(str, 1, idx - 1)
         right = substr(str, idx + 2)
         if (index(right, "::") > 0) return 0
-        if (left ~ /^:/ || left ~ /:$/ \vert{}\vert{} right ~ /^:/ \vert{}\vert{} right ~ /:$/) return 0
+        if (left ~ /^:/ || left ~ /:$/ || right ~ /^:/ || right ~ /:$/) return 0
 
         l_cnt = 0
         if (left != "") {
